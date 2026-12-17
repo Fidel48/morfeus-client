@@ -120,6 +120,10 @@ morfeus/
   - **Fuzzy Typo-Tolerant Tool Gating**: Enhanced `shouldEnableLocalFileToolsInFastChat` to tolerate word concatenation (`listthe`), typos (`fildes`, `dowload`, `fiels`), natural phrasing (`in my dowload folder`, `whats on my desktop`), and multi-turn context retention across follow-up queries.
   - **Hardened Desktop System Prompt**: Instructs models in Fast Chat that they run as a desktop application with native local file inspection tools and must immediately call tools rather than claiming lack of access.
   - **Conversation Compactor**: Token breakdown UI with human-friendly formatting and conversation compaction support to preserve context space for extended sessions.
+- **v0.1.34**: Hardware-AEC Hands-Free Voice, Gradium Phonon Neural TTS Pack & Antigravity IDE Upgrades:
+  - **Native Hardware-AEC Hands-Free Voice (`mac_handsfree.swift` + `handsfree.rs`)**: Dedicated macOS `AVAudioEngine` + `VoiceProcessingIO` (`setVoiceProcessingEnabled(true)`) full-duplex voice engine routing both microphone capture and TTS playback through Apple's hardware echo cancellation (~35 dB speaker bleed reduction), with instant speak-over barge-in, 550ms pre-roll buffering, pause/resume false-alarm recovery, conversational stop phrases (*"stop"*, *"wait"*, *"hold on"*), and secondary transcript echo guard.
+  - **Gradium Phonon Natural English Voice Pack**: Integrated `ptts` (`gradium/phonon-31m-en`, Apache-2.0, built on Kyutai's Mimi) into the local multi-engine TTS server (`kokoro_server.py`) and Settings UI with 8 flagship Natural English voices + 10 expandable voices, one-click install, preview, strict `SPEECH_GENERATION` cancel guards, and automatic `Sources` section speech suppression.
+  - **Agent Coder IDE Upgrades**: Active editor/cursor/selection `<ADDITIONAL_METADATA>` injection, inline **Ask Agent (`⌘I`)** selection action, Antigravity Safe Command Policy + "Always Approve (Session)", built-in Live Preview (`🌐 Preview`) sidecar, interactive integrated terminal & background tasks drawer, `/` slash command palette, `@file` mentions, non-blocking dev server runner with `cwd` scoping, and automatic post-write syntax diagnostics.
 
 ---
 
