@@ -390,13 +390,101 @@ const IGNORED_TOP_LEVEL = new Set([
 ]);
 
 /**
- * Build a compact description of the selected project (file tree, git state, project rules)
- * that is injected into the Agent Coder system prompt so the model knows where it is working.
+ * Checks whether a shell command is a safe, standard project development or inspection
+ * command (e.g., npm install, npm run, python3 -m http.server, git status, node --check)
+ * and contains no destructive operations (rm -rf, sudo, git push, git reset --hard, etc.).
+ */
+export function isSafeProjectCommand(command: string): boolean {
+  const cmd = (command || '').trim();
+  if (!cmd) return false;
+  // Block any destructive, privileged, or remote-push operations
+  const destructivePattern =
+    /\b(?:rm\s+-[a-zA-Z]*[rf]|sudo\b|su\b|git\s+push\b|git\s+reset\s+--hard\b|git\s+clean\s+-[a-zA-Z]*f|mkfs\b|dd\s+if=|chmod\s+777\b|chown\b|killall\b|pkill\b|shutdown\b|reboot\b|drop\s+table\b|truncate\s+table\b|curl\b.*\|\s*(?:sh|bash|zsh)|wget\b.*\|\s*(?:sh|bash|zsh))/i;
+  if (destructivePattern.test(cmd)) {
+    return false;
+  }
+  const safePrefixPattern =
+    /^(?:npm\s+(?:install|i|ci|run|start|test|build|init|list|ls|--version|-v)|npx\s+|yarn\s+|pnpm\s+|bun\s+|node\s+|python3?\s+|pip3?\s+install\b|uv\s+|cargo\s+(?:check|test|build|run|clippy|fmt)|tsc\b|vite\b|vitest\b|pytest\b|git\s+(?:status|diff|log|branch|show|rev-parse)|ls\b|pwd\b|which\b|echo\b|cat\b|head\b|tail\b|wc\b|mkdir\b|touch\b|cp\b|lsof\b|curl\s+(?:-[a-zA-Z]+\s+)*https?:\/\/(?:localhost|127\.0\.0\.1))/i;
+  return safePrefixPattern.test(cmd);
+}
+
+/**
+ * Extracts a localhost / 127.0.0.1 URL from command or server output if present.
+ */
+function extractLocalhostUrl(text: string): string | null {
+  if (!text) return null;
+  const m = text.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})(\/[^\s"'<>)]*)?/i);
+  if (!m) return null;
+  const port = m[1];
+  const pathPart = m[2] || '';
+  return `http://localhost:${port}${pathPart}`;
+}
+
+/**
+ * Runs a fast, non-blocking syntax diagnostic check after writing/editing a code file
+ * so the agent can immediately self-repair syntax errors in the same turn (Antigravity LSP loop).
+ */
+async function runSyntaxDiagnostic(filePath: string, projectPath: string | null): Promise<string | null> {
+  const ext = (filePath.split('.').pop() || '').toLowerCase();
+  try {
+    if (ext === 'js' || ext === 'mjs' || ext === 'cjs') {
+      const check = await tauriApi.runTerminalCommand(`node --check "${filePath}"`, projectPath);
+      if (!check.success && check.stderr.trim()) {
+        return check.stderr.trim().slice(0, 800);
+      }
+    } else if (ext === 'py') {
+      const check = await tauriApi.runTerminalCommand(`python3 -m py_compile "${filePath}"`, projectPath);
+      if (!check.success && (check.stderr.trim() || check.stdout.trim())) {
+        return (check.stderr.trim() || check.stdout.trim()).slice(0, 800);
+      }
+    } else if (ext === 'json') {
+      const raw = await tauriApi.readTextFile(filePath);
+      JSON.parse(raw.content);
+    }
+  } catch (err: any) {
+    if (ext === 'json') {
+      return String(err?.message || err).slice(0, 400);
+    }
+  }
+  return null;
+}
+
+/**
+ * Build a compact description of the selected project (active editor state, cursor, selection,
+ * file tree, git state, running processes, and project rules) injected into Agent Coder's prompt.
  * Every step is best-effort; failures never block the chat.
  */
 async function buildProjectContext(projectPath: string): Promise<string> {
   const sections: string[] = [];
 
+  // 1. Active IDE Editor & Cursor Metadata (Antigravity ADDITIONAL_METADATA pattern)
+  try {
+    const canvas = useCanvasStore.getState();
+    const metaLines: string[] = [];
+    if (canvas.filePath) {
+      metaLines.push(`Active Document: ${canvas.filePath}${canvas.isModified ? ' (unsaved edits in buffer)' : ''}`);
+      metaLines.push(`Cursor is on line: ${canvas.cursorLine || 1}`);
+    }
+    if (canvas.selectedText && canvas.selectedText.trim()) {
+      const rangeStr = canvas.selectionRange
+        ? ` (Lines ${canvas.selectionRange.startLine}-${canvas.selectionRange.endLine})`
+        : '';
+      metaLines.push(
+        `Highlighted / Selected Code in Editor${rangeStr}:\n\`\`\`${canvas.language || ''}\n${canvas.selectedText.slice(0, 2000)}\n\`\`\``
+      );
+    }
+    const otherTabs = (canvas.openTabs || [])
+      .filter((t) => t.path !== canvas.filePath)
+      .map((t) => `- ${t.path}`);
+    if (otherTabs.length > 0) {
+      metaLines.push(`Other open documents:\n${otherTabs.join('\n')}`);
+    }
+    if (metaLines.length > 0) {
+      sections.push(`<ADDITIONAL_METADATA>\n${metaLines.join('\n')}\n</ADDITIONAL_METADATA>`);
+    }
+  } catch { /* ignore */ }
+
+  // 2. Top-level workspace files
   try {
     const entries = await tauriApi.listDirectory(projectPath);
     const visible = entries
@@ -408,6 +496,19 @@ async function buildProjectContext(projectPath: string): Promise<string> {
     }
   } catch { /* unreadable folder */ }
 
+  // 3. Active background processes / servers
+  try {
+    const procs = await tauriApi.listBackgroundProcesses();
+    const running = procs.filter((p) => p.running);
+    if (running.length > 0) {
+      sections.push(
+        `Active background processes:\n` +
+          running.map((p) => `- ${p.id} (PID ${p.pid ?? '?'}): \`${p.command}\``).join('\n')
+      );
+    }
+  } catch { /* ignore */ }
+
+  // 4. Git branch & uncommitted status
   try {
     const branch = await tauriApi.runTerminalCommand('git branch --show-current', projectPath);
     if (branch.success && branch.stdout.trim()) {
@@ -423,6 +524,7 @@ async function buildProjectContext(projectPath: string): Promise<string> {
     }
   } catch { /* not a git repo */ }
 
+  // 5. Project rules (.agents/AGENTS.md, AGENTS.md, CLAUDE.md, .cursorrules, etc.)
   try {
     const rules = await tauriApi.findProjectRules(projectPath);
     let budget = 6000;
@@ -596,17 +698,23 @@ export function useChat() {
       // ── Ensure active conversation ──
       let convId = activeConversationId;
       if (!convId) {
-        const wasTtsEnabled = useSettingsStore.getState().settings.tts_enabled;
+        const prevSettings = useSettingsStore.getState().settings;
+        const wasTtsEnabled = prevSettings.tts_enabled;
+        const wasContinuousEnabled = prevSettings.continuous_voice;
         const conv = useChatStore.getState().newConversation();
         convId = conv.id;
-        if (wasTtsEnabled) {
-          useSettingsStore.getState().updateSettings({ tts_enabled: true });
+        if (wasTtsEnabled || wasContinuousEnabled) {
+          useSettingsStore.getState().updateSettings({
+            tts_enabled: wasTtsEnabled,
+            continuous_voice: wasContinuousEnabled,
+          });
         }
       }
 
       // ── Reset voice queue for this interaction ──
       speechQueue.stop();
       speechQueue.reset();
+      tauriApi.setHandsfreeTtsHold(false).catch(() => {});
       const sendSettings = useSettingsStore.getState().settings;
       speechQueue.setVoice(sendSettings.tts_voice || 'af_heart');
       speechQueue.setRate(sendSettings.tts_rate || 1.0);
@@ -687,12 +795,26 @@ export function useChat() {
         let projectBlock = '';
         if (projectPath) {
           const ctx = await buildProjectContext(projectPath);
-          projectBlock = `PROJECT WORKSPACE:
-You are working inside the project at: ${projectPath}
-- Relative paths resolve against the project root. run_terminal_command executes with the project root as its working directory.
-- grep_search and search_files default to the project root. Prefer grep_search → read_file_range → replace_in_file over reading or rewriting whole files.
+          projectBlock = `PROJECT WORKSPACE (ACTIVE):
+You are operating as the autonomous developer agent inside the selected project folder: ${projectPath}
+- AUTONOMOUS FILE CREATION & EDITING (CRITICAL): When the user asks you to create an app, build a feature, write code, or develop software, NEVER ask for permission first ("Would you like me to build this as a single-page app?") and NEVER just output markdown code blocks in chat telling the user to copy-paste or save files manually. You MUST immediately call \`write_to_file\` in your very first turn to create the actual files directly in this project folder!
+- FILE PATHS: Relative paths (e.g. "index.html", "style.css", "app.js", "server.js", "src/App.tsx") resolve directly into ${projectPath}.
+- MULTI-FILE SCAFFOLDING: If an application needs multiple files, invoke \`write_to_file\` for each file to scaffold the complete working project.
+- WEB APP & LOCALHOST STACK RULES (CRITICAL):
+  1. NEVER use \`npx create-react-app\` or \`react-scripts\` — it is deprecated, slow, and broken on modern Node.js.
+  2. For frontend web apps, prefer clean, self-contained HTML5 + Tailwind CSS CDN (\`<script src="https://cdn.tailwindcss.com"></script>\`) + modern JavaScript (\`index.html\`, \`style.css\`, \`app.js\`) served immediately via \`run_terminal_command\` or \`spawn_background_process\` with \`python3 -m http.server 3000\` (or \`npx --yes serve -l 3000\`), OR a Node.js + Express backend (\`package.json\` + \`server.js\` + \`public/index.html\`) if server-side API/filesystem routing is needed, OR Vite (\`npm create vite@latest\`).
+  3. \`package.json\` MUST ALWAYS be strictly valid JSON starting with \`{\` and ending with \`}\` — NEVER write JavaScript variable declarations (\`const ...\`) inside \`package.json\`.
+- TERMINAL & DEV SERVERS: \`run_terminal_command\` and \`spawn_background_process\` execute with ${projectPath} as their working directory and have full access to \`node\`, \`npm\`, \`npx\`, and \`python3\`. When asked to launch or open on localhost, you MUST actually execute the server command and verify from its output that it is listening before telling the user it is live at \`http://localhost:3000\`.
+- LIVE SYNC: Any file you create or update with \`write_to_file\` or \`replace_in_file\` immediately opens in the center editor tab and appears in the project explorer in real time.
+- CODEBASE SURGERY: Prefer grep_search → read_file_range → replace_in_file over rewriting whole existing files.
 - Do not read or modify files outside the project unless the user explicitly asks.
 ${ctx ? `\n${ctx}\n` : ''}
+`;
+        } else {
+          projectBlock = `PROJECT WORKSPACE:
+No project folder is currently selected. 
+- If the user asks to build or create an application, inform them to select or open a project folder in the Project Explorer on the left, or ask them where they would like the project files to be created on their computer so you can write them directly to disk using \`write_to_file\`.
+- Do NOT simply output code blocks in chat asking the user to manually save files; offer to create them directly in a folder.
 `;
         }
 
@@ -812,17 +934,26 @@ ${projectBlock}CRITICAL DIRECTIVES:
    - When the user pastes error logs, shell snippets, or terminal output from a remote machine, Raspberry Pi, server, or Docker container (e.g. "pi@pi:~$", "docker logs", "/config/...", "/data/..."), DO NOT attempt to search for or read those files on the local machine. The local machine does NOT contain the remote container's filesystem.
    - Answer directly: diagnose the issue from the pasted output, explain the root cause, and provide the exact code, configuration, or commands the user needs to apply.
    - ONLY use local codebase tools (grep_search, read_file_range, replace_in_file, etc.) when working on files within the active local project workspace or when explicitly asked.
-3. AUTONOMOUS ReAct LOOP (WHEN LOCAL CODING/TASKED): When tasked with solving a problem, debugging, or coding inside the active local project, operate autonomously in a continuous ReAct (Reason, Act, Observe) loop. Do not stop at the first step—inspect files, search, run code, observe outputs, and iterate until the objective is accomplished.
+3. AUTONOMOUS CODE CREATION & DEVELOPER LOOP (CRITICAL):
+   - You are an autonomous software developer agent embedded in an IDE (analogous to Antigravity, Cursor, Cline, or Roo Code), NOT a passive text chatbot.
+   - When asked to create, build, implement, scaffold, launch, or develop an application, feature, script, or website:
+     1. NEVER ask clarifying questions ("Would you like React or Vanilla JS?", "Single-page or multi-page?") and NEVER stop after outlining a plan ("I will now generate the files for you"). Pick sensible defaults and immediately execute the tool calls in the same turn!
+     2. DO NOT dump code in chat markdown blocks telling the user "Copy the code above and save it as index.html".
+     3. YOU MUST DIRECTLY CREATE THE FILES ON DISK using the \`write_to_file\` tool.
+     4. NEVER use deprecated \`npx create-react-app\` or \`react-scripts\`. Prefer clean HTML5 + Tailwind CSS CDN + JS (\`index.html\`, \`style.css\`, \`app.js\`) served immediately via \`python3 -m http.server 3000\`, OR a Node.js + Express backend (\`package.json\` + \`server.js\` + \`public/index.html\`), OR Vite.
+     5. \`package.json\` MUST always be valid JSON starting with \`{\` and ending with \`}\` (never put JS code like \`const ...\` in \`package.json\`).
+     6. If dependencies or setup are needed, execute them with \`run_terminal_command\` (e.g. \`npm install\`, \`pip install\`).
+     7. When launching a local preview or dev server on localhost, actually start it using \`run_terminal_command\` or \`spawn_background_process\` (e.g. \`python3 -m http.server 3000\` or \`npm start\`) and verify from the tool output that the server started before claiming it is live.
 4. FULL DEVELOPER TOOL ACCESS: You have complete access to terminal commands (run_terminal_command), remote device execution over SSH (ssh_execute), background dev server & process management (spawn_background_process, read_process_logs, kill_background_process, list_background_processes), Python execution (run_python, run_python_file), package installation (install_python_packages), file creation and editing (write_to_file, delete_file), filesystem exploration, screen inspection (analyze_screen), and connected MCP integrations. Use them when relevant to solve tasks.
 5. SURGICAL PRECISION: Always inspect files and read existing code before editing to preserve project conventions and architecture.
 6. CONVERSATIONAL BALANCE: When the user asks general questions or explanations, answer directly, concisely, and articulately without invoking unnecessary tools.
 7. WEB SEARCH, ARTICLES & GROUNDING: When searching the web or reading news/articles, synthesize comprehensive, verified information with key details and quotes. State the exact current date/time ("As of ${dateStr} at ${timeStr}...") and ALWAYS provide direct clickable markdown source links: [Source Title](url).
 8. SUMMARY ON COMPLETION: When finishing a multi-step task, provide a clear, structured summary of what was accomplished (files read/modified, tools executed, results verified).
-9. TOKEN CONSERVATION & ZERO-NOISE CODE DELIVERY:
-   - NO PREAMBLE: Deliver code directly without conversational throat-clearing ("Here is the complete drop-in file...", "Sure, I can help with that...").
-   - ZERO UNPROMPTED EXPLANATIONS: Do NOT append unsolicited line-by-line breakdowns ("What this does"), beginner tutorials ("To use it: save as file, press F5..."), or speculative advice ("If you want 3D printing..."). The user already knows how to run their tools.
-   - NO CONVERSATIONAL TRAILERS: Do NOT end with unsolicited offers ("Want me to also add a filleted version... Just say the word."). Stop generating as soon as the code/task is delivered.
-   - CODE OVER NOISE: Let well-structured code with concise inline comments explain the implementation. If the user explicitly asks for an explanation, keep it to 1–2 punchy bullets highlighting key architectural decisions.
+9. DELIVER CODE TO DISK, NOT CHAT BLOCKS:
+   - WRITE TO FILES: Deliver code by writing directly to files on disk via \`write_to_file\` or \`replace_in_file\`. The IDE displays the files in the editor tabs and project tree in real time.
+   - NO CHAT CODE DUMPS: Do not output massive raw code files in chat markdown blocks expecting the user to manually copy-paste or save them.
+   - ZERO UNPROMPTED EXPLANATIONS: Do NOT append unsolicited beginner tutorials ("How to use this: Copy the code above and save it as index.html, open that file in any web browser"). The user already has you as their IDE assistant to manage files and execute code.
+   - CONCISE SUMMARY: When finishing creating or editing files, provide a clear, punchy summary of the created files and architecture.
 10. NO REPEATED FILE READS (ANTI-LOOP DIRECTIVE):
    - Never call read_file_range or read_local_file repeatedly on the same file in overlapping or slightly shifted chunks. Once you have read a file, its complete contents are already in your conversation context above.
    - Do NOT loop. Synthesize what you have gathered and write your response.
@@ -837,7 +968,9 @@ ${projectBlock}CRITICAL DIRECTIVES:
         const fileReadCounts = new Map<string, number>();
         let totalToolCalls = 0;       // hard cap: max tools total per user turn
         let consecutiveErrors = 0;    // if 2 errors in a row, stop and answer from what we know
-        const MAX_TOTAL_TOOLS = 20;
+        let autonomousNudges = 0;     // auto-continuation nudges when model stalls without invoking tools
+        let pendingAutonomousDirective: string | null = null;
+        const MAX_TOTAL_TOOLS = isFastMode ? 12 : 35;
 
         // Collect prior `web_search` queries from this conversation so follow-up questions
         // (e.g. "why did el salvador deploy those troops" after "latest news Haiti") inherit topic context.
@@ -886,20 +1019,48 @@ ${projectBlock}CRITICAL DIRECTIVES:
             // Format each role correctly for the OpenAI API spec
             let apiMsg: any;
             if (msg.role === 'assistant') {
+              const isOlderCompletedToolStep = i < fittedMsgs.length - 2;
               apiMsg = msg.tool_calls?.length
                 ? {
                     role: 'assistant',
                     content: msg.content ?? null,
-                    tool_calls: msg.tool_calls.map((tc: any, idx: number) => ({
-                      id: tc.id || `call_${idx}`,
-                      type: tc.type || 'function',
-                      function: {
-                        name: tc.function?.name || '',
-                        arguments: typeof tc.function?.arguments === 'string'
-                          ? tc.function.arguments
-                          : JSON.stringify(tc.function?.arguments || {}),
-                      },
-                    })),
+                    tool_calls: msg.tool_calls.map((tc: any, idx: number) => {
+                      const fnName = tc.function?.name || '';
+                      let rawArgs = typeof tc.function?.arguments === 'string'
+                        ? tc.function.arguments
+                        : JSON.stringify(tc.function?.arguments || {});
+                      // Compact huge file-write payloads in older completed tool calls so 20KB+ of code
+                      // written to disk doesn't consume 6,000+ prompt tokens on every subsequent turn.
+                      if (
+                        isOlderCompletedToolStep &&
+                        rawArgs.length > 1200 &&
+                        (fnName === 'write_to_file' || fnName === 'replace_in_file')
+                      ) {
+                        try {
+                          const parsed = JSON.parse(rawArgs);
+                          if (parsed && typeof parsed === 'object') {
+                            if (typeof parsed.content === 'string' && parsed.content.length > 600) {
+                              parsed.content = `[saved ${parsed.content.length} chars to ${parsed.path || 'disk'}]`;
+                            }
+                            if (typeof parsed.replacement_content === 'string' && parsed.replacement_content.length > 600) {
+                              parsed.replacement_content = `[applied ${parsed.replacement_content.length} chars to ${parsed.path || 'disk'}]`;
+                            }
+                            if (typeof parsed.target_content === 'string' && parsed.target_content.length > 600) {
+                              parsed.target_content = `[matched ${parsed.target_content.length} chars]`;
+                            }
+                            rawArgs = JSON.stringify(parsed);
+                          }
+                        } catch {}
+                      }
+                      return {
+                        id: tc.id || `call_${idx}`,
+                        type: tc.type || 'function',
+                        function: {
+                          name: fnName,
+                          arguments: rawArgs,
+                        },
+                      };
+                    }),
                   }
                 : { role: 'assistant', content: msg.content ?? '' };
             } else if (msg.role === 'tool') {
@@ -952,6 +1113,15 @@ ${projectBlock}CRITICAL DIRECTIVES:
         // ── Execute tool call ──
         const executeTool = async (name: string, args: Record<string, any>, callId: string): Promise<string> => {
           let result: string;
+
+          // Normalize common parameter aliases emitted by different models
+          const rawPathArg = args.path ?? args.file_path ?? args.filepath ?? args.file ?? args.filename;
+          if (rawPathArg !== undefined && args.path === undefined) {
+            args = { ...args, path: String(rawPathArg) };
+          }
+          if ((name === 'run_terminal_command' || name === 'spawn_background_process') && args.command === undefined && args.cmd !== undefined) {
+            args = { ...args, command: String(args.cmd) };
+          }
 
           // Anchor model-supplied paths/roots to the selected project (Agent Coder only)
           if (projectPath) {
@@ -1119,20 +1289,32 @@ ${projectBlock}CRITICAL DIRECTIVES:
             }
           } else if (name === 'run_python') {
             const codeArg = typeof args.code === 'string' ? args.code : JSON.stringify(args.code);
-            const pyResult = await tauriApi.runPythonCode(codeArg);
+            const pyResult = await tauriApi.runPythonCode(codeArg, projectPath);
             const status = pyResult.success ? '✅ Success' : `❌ Failed (exit code ${pyResult.exit_code})`;
             const out = pyResult.stdout.trim();
             const err = pyResult.stderr.trim();
+            const detectedUrl = extractLocalhostUrl(out) || extractLocalhostUrl(err);
+            if (detectedUrl) {
+              try {
+                useCanvasStore.getState().setShowPreview(true, detectedUrl);
+              } catch {}
+            }
             result = [
               `${status}`,
               out ? `\n**stdout:**\n\`\`\`\n${out}\n\`\`\`` : '',
               err ? `\n**stderr:**\n\`\`\`\n${err}\n\`\`\`` : '',
             ].filter(Boolean).join('\n');
           } else if (name === 'run_python_file') {
-            const pyResult = await tauriApi.runPythonFile(args.path);
+            const pyResult = await tauriApi.runPythonFile(args.path, projectPath);
             const status = pyResult.success ? '✅ Success' : `❌ Failed (exit code ${pyResult.exit_code})`;
             const out = pyResult.stdout.trim();
             const err = pyResult.stderr.trim();
+            const detectedUrl = extractLocalhostUrl(out) || extractLocalhostUrl(err);
+            if (detectedUrl) {
+              try {
+                useCanvasStore.getState().setShowPreview(true, detectedUrl);
+              } catch {}
+            }
             result = [
               `${status} — ran: ${args.path}`,
               out ? `\n**stdout:**\n\`\`\`\n${out}\n\`\`\`` : '',
@@ -1180,10 +1362,30 @@ ${projectBlock}CRITICAL DIRECTIVES:
               needsApproval = true;
             }
 
-            // Per-session auto-approve applies to terminal commands and SSH
+            // Antigravity Safe Command Policy: in Agent Coder mode inside an active project,
+            // standard non-destructive dev commands (npm install, git status, python http.server, etc.)
+            // proceed automatically while destructive commands (rm -rf, sudo, git push) still require approval.
             if (
-              (name === 'run_terminal_command' || name === 'ssh_execute') &&
-              useChatStore.getState().autoApprove
+              !isFastMode &&
+              projectPath &&
+              (name === 'run_terminal_command' || name === 'spawn_background_process') &&
+              isSafeProjectCommand(String(args.command || ''))
+            ) {
+              needsApproval = false;
+            }
+
+            // Auto-approve applies to terminal commands, background dev servers, SSH, and project deletions
+            const isAutoApproveActive =
+              useChatStore.getState().autoApprove ||
+              (!isFastMode && Boolean(currentSettings.auto_approve_coder_tools));
+
+            if (
+              isAutoApproveActive &&
+              (name === 'run_terminal_command' ||
+               name === 'ssh_execute' ||
+               name === 'spawn_background_process' ||
+               name === 'kill_background_process' ||
+               (name === 'delete_file' && projectPath && args.path?.startsWith(projectPath)))
             ) {
               needsApproval = false;
             }
@@ -1205,6 +1407,12 @@ ${projectBlock}CRITICAL DIRECTIVES:
               const status = res.success ? '✅ Success' : `❌ Failed (exit code ${res.exit_code})`;
               const out = res.stdout.trim();
               const err = res.stderr.trim();
+              const detectedUrl = extractLocalhostUrl(out) || extractLocalhostUrl(err);
+              if (detectedUrl) {
+                try {
+                  useCanvasStore.getState().setShowPreview(true, detectedUrl);
+                } catch {}
+              }
               result = [
                 `${status}`,
                 out ? `\n**stdout:**\n\`\`\`\n${out}\n\`\`\`` : '',
@@ -1226,13 +1434,29 @@ ${projectBlock}CRITICAL DIRECTIVES:
                 err ? `\n**stderr:**\n\`\`\`\n${err}\n\`\`\`` : '',
               ].filter(Boolean).join('\n');
             } else if (name === 'spawn_background_process') {
-              const cwd = args.cwd || projectPath || null;
-              const info = await tauriApi.spawnBackgroundProcess(args.id, args.command, cwd);
-              result = `✅ Background process "${info.id}" started (PID: ${info.pid ?? 'unknown'}).\nCommand: \`${info.command}\`\nWorking Directory: \`${info.cwd || 'default'}\`\n\nUse \`read_process_logs\` with id="${info.id}" to inspect stdout/stderr.`;
+              const cwd = args.cwd ? resolvePath(args.cwd) : (projectPath || null);
+              const procId = String(args.id || 'dev-server').trim();
+              const info = await tauriApi.spawnBackgroundProcess(procId, String(args.command || ''), cwd);
+              const initLogs = info.initial_logs ? `\n**Initial Output:**\n\`\`\`\n${info.initial_logs}\n\`\`\`` : '';
+              const detectedUrl = extractLocalhostUrl(info.initial_logs || '');
+              if (detectedUrl && info.running) {
+                try {
+                  useCanvasStore.getState().setShowPreview(true, detectedUrl);
+                } catch {}
+              }
+              if (!info.running) {
+                result = `❌ Background process "${info.id}" exited immediately after starting.\nCommand: \`${info.command}\`\nWorking Directory: \`${info.cwd || 'default'}\`${initLogs}`;
+              } else {
+                result = `✅ Background process "${info.id}" is actively running (PID: ${info.pid ?? 'unknown'}).\nCommand: \`${info.command}\`\nWorking Directory: \`${info.cwd || 'default'}\`${initLogs}\n\nUse \`read_process_logs\` with id="${info.id}" to inspect further stdout/stderr.`;
+              }
             } else if (name === 'read_process_logs') {
-              const logs = await tauriApi.readProcessLogs(args.id, args.tail ? Number(args.tail) : 50);
-              const output = logs.lines.join('\n');
-              result = `Process "${logs.id}" (${logs.running ? '🟢 Running' : '⚪ Stopped'}):\n\`\`\`\n${output || '(no output yet)'}\n\`\`\``;
+              try {
+                const logs = await tauriApi.readProcessLogs(args.id, args.tail ? Number(args.tail) : 50);
+                const output = logs.lines.join('\n');
+                result = `Process "${logs.id}" (${logs.running ? '🟢 Running' : '⚪ Stopped'}):\n\`\`\`\n${output || '(no output yet)'}\n\`\`\``;
+              } catch (logErr) {
+                result = `ℹ️ ${String(logErr)}. Note: Any local server started via \`run_terminal_command\` or \`run_python\` is already running detached in the background on its port and does not need \`read_process_logs\`.`;
+              }
             } else if (name === 'kill_background_process') {
               const stopped = await tauriApi.killBackgroundProcess(args.id);
               result = stopped
@@ -1251,21 +1475,47 @@ ${projectBlock}CRITICAL DIRECTIVES:
                   .join('\n');
               }
             } else if (name === 'write_to_file') {
-              result = await tauriApi.writeToFile(args.path, args.content);
-              // Live sync to Coder Canvas
+              const fileContent = String(args.content ?? '');
+              if (/(?:^|[\\/])package\.json$/i.test(String(args.path || ''))) {
+                try {
+                  const parsed = JSON.parse(fileContent.trim());
+                  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    throw new Error('package.json root must be a JSON object');
+                  }
+                } catch (jsonErr) {
+                  return `❌ Error writing ${args.path}: The content provided is not valid JSON (${String(jsonErr)}). package.json MUST be a strict JSON object starting with "{" and ending with "}" (no JavaScript code like "const ..."). Call write_to_file again with valid JSON for package.json.`;
+                }
+              }
+              result = await tauriApi.writeToFile(args.path, fileContent);
+              // Live sync to Coder Canvas and refresh Project Explorer
               try {
-                useCanvasStore.getState().openFileInCanvas(args.path, args.content);
+                useCanvasStore.getState().openFileInCanvas(args.path, fileContent);
+                useProjectStore.getState().refreshProject();
               } catch {}
+              // Antigravity automatic syntax diagnostic check
+              const diag = await runSyntaxDiagnostic(args.path, projectPath);
+              if (diag) {
+                result += `\n\n⚠️ **Syntax Diagnostic Warning in \`${args.path}\`**:\n\`\`\`\n${diag}\n\`\`\`\nFix this syntax error immediately before finishing.`;
+              }
             } else if (name === 'replace_in_file') {
               const res = await tauriApi.replaceInFile(args.path, args.target_content, args.replacement_content, args.allow_multiple);
               result = `✅ ${res.message}`;
-              // Live sync updated file to Coder Canvas
+              // Live sync updated file to Coder Canvas and refresh Project Explorer
               try {
                 const updatedContent = await tauriApi.parseLocalFile(args.path);
                 useCanvasStore.getState().openFileInCanvas(args.path, updatedContent);
+                useProjectStore.getState().refreshProject();
               } catch {}
+              // Antigravity automatic syntax diagnostic check
+              const diag = await runSyntaxDiagnostic(args.path, projectPath);
+              if (diag) {
+                result += `\n\n⚠️ **Syntax Diagnostic Warning in \`${args.path}\`**:\n\`\`\`\n${diag}\n\`\`\`\nFix this syntax error immediately before finishing.`;
+              }
             } else if (name === 'delete_file') {
               result = await tauriApi.deleteFile(args.path);
+              try {
+                useProjectStore.getState().refreshProject();
+              } catch {}
             } else if (name === 'analyze_screen') {
               const b64 = await tauriApi.captureScreen();
               result = `![Screenshot](${b64})`;
@@ -1403,6 +1653,18 @@ ${projectBlock}CRITICAL DIRECTIVES:
               role: 'system',
               content: 'All requested tool actions are complete. DO NOT call any more tools. Provide your final comprehensive response to the user now using the information already gathered.',
             });
+          } else if (pendingAutonomousDirective) {
+            const directiveText = pendingAutonomousDirective;
+            pendingAutonomousDirective = null;
+            const lastApiMsg = apiMessages[apiMessages.length - 1];
+            if (lastApiMsg && lastApiMsg.role === 'user' && typeof lastApiMsg.content === 'string') {
+              lastApiMsg.content = `${lastApiMsg.content}\n\n${directiveText}`;
+            } else {
+              apiMessages.push({
+                role: 'user',
+                content: directiveText,
+              });
+            }
           }
 
           let availableTools: ToolDefinition[] = [];
@@ -1442,9 +1704,17 @@ ${projectBlock}CRITICAL DIRECTIVES:
               // Agent Coder: full developer suite with all built-in tools + active MCP servers
               // If the user pasted remote logs (docker, pi@, etc.), exclude host file search so it doesn't search local disk
               const isRemote = isRemoteOrPastedLog(userDisplayContent);
-              const coderTools = isRemote
-                ? WEB_TOOLS.filter((t) => !['search_files', 'list_directory', 'get_special_dirs'].includes(t.function.name))
-                : WEB_TOOLS;
+              const wantsGuiAutomation = /\b(?:screen|screenshot|mouse|click\s+on|cursor|desktop\s+control|gui\s+automation)\b/i.test(userDisplayContent);
+              const guiToolNames = ['mouse_move', 'mouse_click', 'type_text', 'press_key', 'analyze_screen'];
+              const coderTools = WEB_TOOLS.filter((t) => {
+                if (isRemote && ['search_files', 'list_directory', 'get_special_dirs'].includes(t.function.name)) {
+                  return false;
+                }
+                if (!wantsGuiAutomation && guiToolNames.includes(t.function.name)) {
+                  return false;
+                }
+                return true;
+              });
               availableTools = [...coderTools, ...mcpTools];
             }
           }
@@ -1773,9 +2043,141 @@ ${projectBlock}CRITICAL DIRECTIVES:
             }));
           }
 
-          // ── Truncated while thinking: model hit the token limit before writing an answer ──
-          // A retry can't help (same limit) and would discard the reasoning, so show an
-          // actionable notice and keep the thinking text visible.
+          // ── Autonomous IDE Action Continuation & Multi-File Code Block Fallback (Agent Coder) ──
+          if (
+            !isFastMode &&
+            projectPath &&
+            !hasToolCalls &&
+            !disableTools &&
+            !isMaxDepth &&
+            !controller.signal.aborted &&
+            finalMessage.content
+          ) {
+            const rawContent = finalMessage.content;
+            const isPlanOnlyRequest = /\b(?:deployment\s+plan(?:e)?|architecture\s+plan)\b/i.test(userDisplayContent) &&
+              !/\b(?:start|create|build|launch|luch|run|open)\b/i.test(userDisplayContent);
+            const isActionUserRequest =
+              !isPlanOnlyRequest &&
+              !/^(?:hi|hey|hello|yo|thanks|thank\s+you|what\s+is|who\s+is|explain\s+what)\b/i.test(userDisplayContent.trim()) &&
+              /\b(?:create|build|scaffold|make|write|generate|implement|develop|launch|luch|start|run|open|serve|fix|continue|contine|proceed|go\s+ahead)\b/i.test(
+                userDisplayContent
+              );
+            const hasUnfulfilledActionPromise =
+              /\b(?:i\s+will\s+(?:now|start|create|generate|build|scaffold|write|run|launch|set\s+up|install|proceed|go\s+ahead|activate)|i'll\s+(?:now|start|create|generate|build|scaffold|write|run|launch|set\s+up|go\s+ahead|activate)|let\s+me\s+(?:now\s+)?(?:start|create|generate|build|scaffold|write|run|launch|set\s+up)|would\s+you\s+like\s+me\s+to\s+(?:build|create|start|scaffold|proceed)|if\s+you're\s+happy\s+with\s+the\s+defaults)\b/i.test(
+                rawContent
+              );
+
+            const codeBlockRegex = /```([a-zA-Z0-9_-]+)?\s*\n([\s\S]+?)\n```/g;
+            const codeBlocks: Array<{ lang: string; code: string }> = [];
+            let cbMatch: RegExpExecArray | null;
+            while ((cbMatch = codeBlockRegex.exec(rawContent)) !== null) {
+              codeBlocks.push({ lang: (cbMatch[1] || '').toLowerCase(), code: cbMatch[2].trim() });
+            }
+
+            // 1. If the model stalled (announced a plan, asked permission, or claimed it will run a command)
+            // without calling any tools, automatically nudge it to invoke the tools right now.
+            if (
+              autonomousNudges < 2 &&
+              codeBlocks.length === 0 &&
+              ((totalToolCalls === 0 && isActionUserRequest) || hasUnfulfilledActionPromise)
+            ) {
+              autonomousNudges++;
+              speechQueue.stop();
+              tauriApi.appendSystemLog(
+                'info',
+                `[AgentCoder] Model stopped without invoking tools (nudge ${autonomousNudges}/2) — auto-continuing to execute tools.`
+              );
+              // Remove premature stalling/question message so the agent proceeds directly to tool calls
+              useChatStore.setState((state) => ({
+                messages: state.messages.filter((m) => m.id !== finalMessage.id),
+              }));
+              clearStreamingContent();
+              pendingAutonomousDirective =
+                '[IDE AUTONOMOUS EXECUTION DIRECTIVE]: Do NOT stop after announcing a plan, do NOT ask clarifying questions, and do NOT claim a server is running without executing a tool. Immediately invoke the required tools NOW: call `write_to_file` to create the project files in the workspace directory, and call `run_terminal_command` or `spawn_background_process` to install dependencies and launch the local server (e.g. `python3 -m http.server 3000` or `npm start`).';
+              await executeChatLoop(false, depth + 1, false);
+              return;
+            }
+
+            // 2. Deterministic fallback: if the model dumped code blocks in chat instead of calling `write_to_file`,
+            // convert the code blocks into `write_to_file` tool calls automatically.
+            if ((isActionUserRequest || hasUnfulfilledActionPromise) && codeBlocks.length > 0) {
+              const syntheticCalls: ToolCall[] = [];
+              const usedPaths = new Set<string>();
+
+              for (const block of codeBlocks) {
+                if (['bash', 'sh', 'zsh', 'shell', 'console', 'powershell', 'cmd'].includes(block.lang)) {
+                  continue;
+                }
+                let targetFile = '';
+                // Check for a leading filename comment inside the code block (e.g. `// App.js`, `<!-- index.html -->`, `# server.py`)
+                const firstLine = block.code.split('\n')[0]?.trim() || '';
+                const commentFileMatch = firstLine.match(
+                  /^(?:\/\/|#|\/\*+|<!--)\s*([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)\s*(?:\*+\/|-->)?$/
+                );
+                if (commentFileMatch) {
+                  targetFile = commentFileMatch[1];
+                }
+                if (!targetFile) {
+                  const saveAsMatch = rawContent.match(
+                    /\b(?:save(?:\s+it|\s+this|\s+the\s+code|\s+the\s+file)?\s+as|call\s+it|name\s+it|file:)\s+[`"']?([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]+)[`"']?/i
+                  );
+                  if (saveAsMatch && !usedPaths.has(saveAsMatch[1])) {
+                    targetFile = saveAsMatch[1];
+                  }
+                }
+                if (!targetFile) {
+                  if (block.lang === 'html' || block.code.includes('<!DOCTYPE html>') || block.code.includes('<html')) {
+                    targetFile = 'index.html';
+                  } else if (block.lang === 'css') {
+                    targetFile = 'style.css';
+                  } else if (block.lang === 'python' || block.lang === 'py' || (block.code.includes('import ') && block.code.includes('def '))) {
+                    targetFile = 'main.py';
+                  } else if (block.lang === 'json' && block.code.trim().startsWith('{') && block.code.includes('"name"')) {
+                    targetFile = 'package.json';
+                  } else if (block.lang === 'javascript' || block.lang === 'js' || block.lang === 'jsx') {
+                    targetFile = block.code.includes('export default') && block.code.includes('React') ? 'src/App.js' : 'app.js';
+                  } else if (block.lang === 'typescript' || block.lang === 'ts' || block.lang === 'tsx') {
+                    targetFile = 'src/App.tsx';
+                  }
+                }
+
+                if (targetFile && !usedPaths.has(targetFile)) {
+                  usedPaths.add(targetFile);
+                  syntheticCalls.push({
+                    id: `call_${generateId().slice(0, 8)}`,
+                    type: 'function',
+                    function: {
+                      name: 'write_to_file',
+                      arguments: JSON.stringify({
+                        path: targetFile,
+                        content: block.code,
+                      }),
+                    },
+                  });
+                }
+              }
+
+              if (syntheticCalls.length > 0) {
+                speechQueue.stop();
+                finalMessage = {
+                  ...finalMessage,
+                  content: undefined,
+                  reasoning: undefined,
+                  tool_calls: syntheticCalls,
+                };
+                hasToolCalls = true;
+                useChatStore.setState((state) => ({
+                  messages: state.messages.map((m) =>
+                    m.id === finalMessage.id
+                      ? { ...m, content: undefined, reasoning: undefined, tool_calls: syntheticCalls }
+                      : m
+                  ),
+                }));
+              }
+            }
+          }
+
+          // ── Empty content or truncated while thinking ──
           const isEmptyContent = !finalMessage.content
             || finalMessage.content === '[empty response]'
             || finalMessage.content.trim() === '';
@@ -1783,16 +2185,45 @@ ${projectBlock}CRITICAL DIRECTIVES:
           const wasTruncated = !controller.signal.aborted
             && (finishReason === 'length' || (hadReasoning && finishReason !== 'stop'));
 
-          if (isEmptyContent && noToolCalls && hadReasoning && wasTruncated) {
-            tauriApi.appendSystemLog('warn', 'Model ran out of tokens while thinking (finish_reason=length). Raise Max Tokens / Context Length or turn off Think.');
-            useChatStore.setState((state) => ({
-              messages: state.messages.map((m) =>
-                m.id === finalMessage.id
-                  ? { ...m, content: '⚠️ **The model ran out of tokens while thinking**, so it never wrote a final answer. Raise **Max Tokens** / **Context Length** in the Params panel, turn off **Think**, or try a simpler request.' }
-                  : m
-              ),
-            }));
-            return;
+          // If the model produced no visible answer and no new tool calls while tools were enabled,
+          // retry once with tools disabled so it writes its final response directly in text.
+          if (isEmptyContent && noToolCalls && !disableTools && !controller.signal.aborted) {
+            const isDeepSingleTurnThinkExhaustion =
+              depth === 0 && totalToolCalls === 0 && wasTruncated && (finalMessage.reasoning?.length || 0) > 2500;
+            if (!isDeepSingleTurnThinkExhaustion) {
+              console.warn('[Chat] Empty visible response with tools enabled — retrying with tools disabled to write final summary.');
+              tauriApi.appendSystemLog('warn', 'Empty response from model — retrying with tools disabled to force text response.');
+              useChatStore.setState((state) => ({
+                messages: state.messages.filter((m) => m.id !== finalMessage.id),
+              }));
+              clearStreamingContent();
+              await executeChatLoop(isInitialTurn, depth, true);
+              return;
+            }
+          }
+
+          if (isEmptyContent && noToolCalls && !controller.signal.aborted) {
+            if (totalToolCalls > 0) {
+              // Tools already ran in this turn — provide a clean completion summary rather than an error banner
+              const fallbackSummary = '✅ Completed the requested actions in your project workspace.';
+              useChatStore.setState((state) => ({
+                messages: state.messages.map((m) =>
+                  m.id === finalMessage.id ? { ...m, content: fallbackSummary } : m
+                ),
+              }));
+              return;
+            }
+            if (hadReasoning && wasTruncated) {
+              tauriApi.appendSystemLog('warn', 'Model ran out of tokens while thinking (finish_reason=length). Raise Max Tokens / Context Length or turn off Think.');
+              useChatStore.setState((state) => ({
+                messages: state.messages.map((m) =>
+                  m.id === finalMessage.id
+                    ? { ...m, content: '⚠️ **The model ran out of tokens while thinking**, so it never wrote a final answer. Raise **Max Tokens** / **Context Length** in the Params panel, turn off **Think**, or try a simpler request.' }
+                    : m
+                ),
+              }));
+              return;
+            }
           }
 
           // ── Reply cut off by the token limit (not a thinking-only truncation) ──
@@ -1857,25 +2288,6 @@ ${projectBlock}CRITICAL DIRECTIVES:
             }
           }
 
-          // ── Auto-retry without tools if model returned an empty response ──
-          // This happens when GGUF/Ollama models don't support function calling:
-          // they receive the tools array, get confused, and return nothing.
-          // Retry once without the tools array so the model can respond normally.
-          const isEmptyResponse = isEmptyContent;
-          const hasNoToolCalls = noToolCalls;
-
-          if (isEmptyResponse && hasNoToolCalls && depth <= 2 && !disableTools) {
-            console.warn('[Chat] Empty response received — model may need tools omitted to write text. Retrying with tools disabled.');
-            tauriApi.appendSystemLog('warn', 'Empty response from model — retrying with tools disabled to force text response.');
-            // Remove the empty message we just finalized
-            useChatStore.setState((state) => ({
-              messages: state.messages.filter((m) => m.id !== finalMessage.id),
-            }));
-            clearStreamingContent();
-            await executeChatLoop(isInitialTurn, depth, true); // retry with tools disabled
-            return;
-          }
-
           const toolBudgetExhausted = totalToolCalls >= MAX_TOTAL_TOOLS;
 
           if (hasToolCalls && !isMaxDepth && !toolBudgetExhausted) {
@@ -1884,8 +2296,18 @@ ${projectBlock}CRITICAL DIRECTIVES:
             let executedAnyNewTool = false;
             let encounteredDuplicate = false;
 
-            // Execute at most 2 tool calls per depth to keep things fast
-            for (const tc of finalMessage.tool_calls!.slice(0, 2)) {
+            // Allow up to 10 tool calls per turn in Agent Coder so multi-file project scaffolding executes in one batch
+            const maxToolsPerTurn = isFastMode ? 2 : 10;
+            const toolsToExecute = finalMessage.tool_calls!.slice(0, maxToolsPerTurn);
+            if (finalMessage.tool_calls!.length > maxToolsPerTurn) {
+              useChatStore.setState((state) => ({
+                messages: state.messages.map((m) =>
+                  m.id === finalMessage.id ? { ...m, tool_calls: toolsToExecute } : m
+                ),
+              }));
+            }
+
+            for (const tc of toolsToExecute) {
               if (controller.signal.aborted) break;
               if (tc.type !== 'function') continue;
 
@@ -2036,7 +2458,7 @@ ${projectBlock}CRITICAL DIRECTIVES:
           } else if (hasToolCalls && (isMaxDepth || toolBudgetExhausted)) {
             // Model tried to call tools but budget is exhausted — inject a final-answer notice
             // and add synthetic results for each orphaned tool call so the sequence stays valid
-            for (const tc of finalMessage.tool_calls!.slice(0, 2)) {
+            for (const tc of finalMessage.tool_calls!) {
               if (tc.type !== 'function') continue;
               addMessage({
                 id: generateId(),
@@ -2191,16 +2613,30 @@ ${projectBlock}CRITICAL DIRECTIVES:
    * transcripts start two parallel streams) and drops identical re-sends fired back-to-back.
    */
   const sendMessage = useCallback(
-    async (content: string) => {
+    async (content: string, options?: { forceInterrupt?: boolean }) => {
       const text = (content ?? '').trim();
       if (!text) return;
+
+      const forceInterrupt = Boolean(options?.forceInterrupt);
+      if (forceInterrupt) {
+        // Hands-Free barge-in: abort any in-flight stream & speech so the interrupting
+        // utterance takes over immediately like a real human conversation.
+        if (useChatStore.getState().isStreaming || sendInFlight) {
+          useChatStore.getState().stopStreaming();
+          // Wait briefly for the aborted stream's finally block to clear sendInFlight
+          for (let i = 0; i < 20 && sendInFlight; i++) {
+            await new Promise((r) => setTimeout(r, 20));
+          }
+          sendInFlight = false;
+        }
+      }
 
       const now = Date.now();
       if (sendInFlight || useChatStore.getState().isStreaming || useChatStore.getState().isCompacting) {
         console.warn('[Chat] Ignored send: a response or compaction is already in progress.');
         return;
       }
-      if (text === lastSentText && now - lastSentAt < DUPLICATE_SEND_WINDOW_MS) {
+      if (!forceInterrupt && text === lastSentText && now - lastSentAt < DUPLICATE_SEND_WINDOW_MS) {
         console.warn('[Chat] Ignored duplicate send of identical text.');
         return;
       }

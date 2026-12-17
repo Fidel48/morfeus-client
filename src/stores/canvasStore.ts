@@ -1,9 +1,15 @@
 import { create } from 'zustand';
 import { tauriApi } from '@/lib/tauri';
+import { useProjectStore } from '@/stores/projectStore';
 
 export interface EditorTab {
   path: string;
   name: string;
+}
+
+export interface SelectionRange {
+  startLine: number;
+  endLine: number;
 }
 
 export interface CanvasState {
@@ -13,6 +19,12 @@ export interface CanvasState {
   originalCode: string | null;
   isModified: boolean;
   showDiff: boolean;
+  showPreview: boolean;
+  previewUrl: string | null;
+  previewRefreshKey: number;
+  cursorLine: number;
+  selectedText: string;
+  selectionRange: SelectionRange | null;
   consoleOutput: string | null;
   isExecuting: boolean;
   openTabs: EditorTab[];
@@ -26,6 +38,11 @@ export interface CanvasState {
   switchTab: (filePath: string) => Promise<void>;
   setShowDiff: (show: boolean) => void;
   toggleDiff: () => void;
+  setShowPreview: (show: boolean, url?: string | null) => void;
+  togglePreview: () => void;
+  setPreviewUrl: (url: string | null) => void;
+  refreshPreview: () => void;
+  setCursorAndSelection: (cursorLine: number, selectedText: string, selectionRange: SelectionRange | null) => void;
   setConsoleOutput: (output: string | null) => void;
   clearConsole: () => void;
   setIsExecuting: (executing: boolean) => void;
@@ -76,6 +93,12 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
   originalCode: null,
   isModified: false,
   showDiff: false,
+  showPreview: false,
+  previewUrl: null,
+  previewRefreshKey: 0,
+  cursorLine: 1,
+  selectedText: '',
+  selectionRange: null,
   consoleOutput: null,
   isExecuting: false,
   openTabs: [],
@@ -102,6 +125,9 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       originalCode: content,
       isModified: false,
       showDiff: false,
+      cursorLine: 1,
+      selectedText: '',
+      selectionRange: null,
       consoleOutput: null,
       openTabs: updatedTabs,
     });
@@ -178,9 +204,40 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     await get().openFileFromDisk(tabPath);
   },
 
-  setShowDiff: (show: boolean) => set({ showDiff: show }),
+  setShowDiff: (show: boolean) => set({ showDiff: show, ...(show ? { showPreview: false } : {}) }),
 
-  toggleDiff: () => set((state) => ({ showDiff: !state.showDiff })),
+  toggleDiff: () =>
+    set((state) => ({
+      showDiff: !state.showDiff,
+      ...(!state.showDiff ? { showPreview: false } : {}),
+    })),
+
+  setShowPreview: (show: boolean, url?: string | null) =>
+    set((state) => ({
+      showPreview: show,
+      ...(url !== undefined ? { previewUrl: url } : {}),
+      ...(show ? { showDiff: false, previewRefreshKey: state.previewRefreshKey + 1 } : {}),
+    })),
+
+  togglePreview: () =>
+    set((state) => ({
+      showPreview: !state.showPreview,
+      ...(!state.showPreview ? { showDiff: false, previewRefreshKey: state.previewRefreshKey + 1 } : {}),
+    })),
+
+  setPreviewUrl: (url: string | null) =>
+    set((state) => ({
+      previewUrl: url,
+      previewRefreshKey: state.previewRefreshKey + 1,
+    })),
+
+  refreshPreview: () =>
+    set((state) => ({
+      previewRefreshKey: state.previewRefreshKey + 1,
+    })),
+
+  setCursorAndSelection: (cursorLine, selectedText, selectionRange) =>
+    set({ cursorLine, selectedText, selectionRange }),
 
   setConsoleOutput: (output: string | null) => set({ consoleOutput: output }),
 
@@ -195,7 +252,11 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
     }
     try {
       await tauriApi.writeToFile(filePath, code);
-      set({ originalCode: code, isModified: false });
+      set((state) => ({
+        originalCode: code,
+        isModified: false,
+        previewRefreshKey: state.previewRefreshKey + 1,
+      }));
       return { success: true, message: `Successfully saved ${filePath}` };
     } catch (err) {
       return { success: false, message: `Failed to save: ${String(err)}` };
@@ -204,29 +265,46 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
 
   runCurrentCode: async () => {
     const { code, language, filePath } = get();
+    const projectPath = useProjectStore.getState().activeProjectPath;
+
+    if (language === 'html' || (filePath && /\.html?$/i.test(filePath))) {
+      set((state) => ({
+        showPreview: true,
+        showDiff: false,
+        previewRefreshKey: state.previewRefreshKey + 1,
+      }));
+      return;
+    }
+
     set({ isExecuting: true, consoleOutput: 'Executing...' });
 
     try {
       let output = '';
 
       if (language === 'python') {
-        const res = await tauriApi.runPythonCode(code);
+        const res = await tauriApi.runPythonCode(code, projectPath);
         const header = res.success ? '✅ Execution finished' : `❌ Failed (exit code ${res.exit_code})`;
         const out = res.stdout ? `\n--- stdout ---\n${res.stdout}` : '';
         const err = res.stderr ? `\n--- stderr ---\n${res.stderr}` : '';
         output = `${header}${out}${err}`;
       } else if (language === 'bash' || language === 'sh') {
-        const res = await tauriApi.runTerminalCommand(code);
+        const res = await tauriApi.runTerminalCommand(code, projectPath);
         const header = res.success ? '✅ Command finished' : `❌ Failed (exit code ${res.exit_code})`;
         const out = res.stdout ? `\n--- stdout ---\n${res.stdout}` : '';
         const err = res.stderr ? `\n--- stderr ---\n${res.stderr}` : '';
         output = `${header}${out}${err}`;
+      } else if ((language === 'javascript' || language === 'typescript') && filePath) {
+        const res = await tauriApi.runTerminalCommand(`node "${filePath}"`, projectPath);
+        const header = res.success ? '✅ Node execution finished' : `❌ Failed (exit code ${res.exit_code})`;
+        const out = res.stdout ? `\n--- stdout ---\n${res.stdout}` : '';
+        const err = res.stderr ? `\n--- stderr ---\n${res.stderr}` : '';
+        output = `${header}${out}${err}`;
       } else if (language === 'openscad' && filePath) {
-        const res = await tauriApi.runTerminalCommand(`openscad -o /tmp/morfeus_preview.png --preview "${filePath}" 2>&1 || openscad "${filePath}"`);
+        const res = await tauriApi.runTerminalCommand(`openscad -o /tmp/morfeus_preview.png --preview "${filePath}" 2>&1 || openscad "${filePath}"`, projectPath);
         output = res.stdout || res.stderr || 'OpenSCAD launched.';
       } else if (filePath) {
         output = `Running file: ${filePath}...\n`;
-        const res = await tauriApi.runTerminalCommand(`cat "${filePath}" | head -n 50`);
+        const res = await tauriApi.runTerminalCommand(`cat "${filePath}" | head -n 50`, projectPath);
         output += res.stdout || res.stderr;
       } else {
         output = `Language '${language}' scratchpad cannot be auto-executed directly without a file path or compiler.\nUse Python, Bash, or specify a project file to run.`;
@@ -246,6 +324,12 @@ export const useCanvasStore = create<CanvasState>((set, get) => ({
       originalCode: null,
       isModified: false,
       showDiff: false,
+      showPreview: false,
+      previewUrl: null,
+      previewRefreshKey: 0,
+      cursorLine: 1,
+      selectedText: '',
+      selectionRange: null,
       consoleOutput: null,
       isExecuting: false,
       openTabs: [],

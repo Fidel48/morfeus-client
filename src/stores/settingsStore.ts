@@ -236,6 +236,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   continuous_voice: false,
   think_enabled: false,
   debug_mode: false,
+  auto_approve_coder_tools: false,
 };
 
 export interface ConfiguredModelOption {

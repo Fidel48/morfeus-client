@@ -3,6 +3,7 @@ fn main() {
     {
         use std::process::Command;
         println!("cargo:rerun-if-changed=src/mac_speech.swift");
+        println!("cargo:rerun-if-changed=src/mac_handsfree.swift");
         println!("cargo:rerun-if-changed=src/mac_audio.m");
         println!("cargo:rerun-if-changed=Info.plist");
 
@@ -30,6 +31,31 @@ fn main() {
         if let Ok(s) = status {
             if s.success() {
                 println!("cargo:rustc-env=MAC_SPEECH_BIN={}", speech_target);
+            }
+        }
+
+        // 1b. Compile mac_handsfree swift binary (AVAudioEngine + hardware VoiceProcessingIO AEC)
+        let handsfree_target = format!("{}/mac_handsfree", out_dir);
+        let hf_status = Command::new("swiftc")
+            .args([
+                "src/mac_handsfree.swift",
+                "-O",
+                "-Xlinker",
+                "-sectcreate",
+                "-Xlinker",
+                "__TEXT",
+                "-Xlinker",
+                "__info_plist",
+                "-Xlinker",
+                "Info.plist",
+                "-o",
+                &handsfree_target,
+            ])
+            .status();
+
+        if let Ok(s) = hf_status {
+            if s.success() {
+                println!("cargo:rustc-env=MAC_HANDSFREE_BIN={}", handsfree_target);
             }
         }
 

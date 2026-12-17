@@ -14,12 +14,40 @@ import { useVoiceStore } from '@/stores/voiceStore';
 // ── Voice registry ─────────────────────────────────────────────────────────────
 
 export interface KokoroVoice {
-  id: string;          // e.g. "af_heart"
-  label: string;       // Display name e.g. "Heart"
+  id: string;          // e.g. "af_heart" or "phonon_Harper"
+  label: string;       // Display name e.g. "Heart" or "Harper"
   gender: 'female' | 'male';
   accent: 'American' | 'British';
   emoji?: string;
+  description?: string;
+  engine?: 'kokoro' | 'phonon';
 }
+
+export const PHONON_VOICES: KokoroVoice[] = [
+  { id: 'phonon_Harper',  label: 'Harper',  gender: 'female', accent: 'American', description: 'Modern, confident & friendly', engine: 'phonon' },
+  { id: 'phonon_Juniper', label: 'Juniper', gender: 'female', accent: 'American', description: 'Cheerful & warm presence',     engine: 'phonon' },
+  { id: 'phonon_Zoey',    label: 'Zoey',    gender: 'female', accent: 'American', description: 'Playful & upbeat energy',      engine: 'phonon' },
+  { id: 'phonon_Everly',  label: 'Everly',  gender: 'female', accent: 'American', description: 'Soft-edged & relaxed',         engine: 'phonon' },
+  { id: 'phonon_Miles',   label: 'Miles',   gender: 'male',   accent: 'American', description: 'Resonant & decisive',          engine: 'phonon' },
+  { id: 'phonon_Easton',  label: 'Easton',  gender: 'male',   accent: 'American', description: 'Punchy & crisp',               engine: 'phonon' },
+  { id: 'phonon_Maeve',   label: 'Maeve',   gender: 'female', accent: 'British',  description: 'Sparky & attentive',           engine: 'phonon' },
+  { id: 'phonon_Alfie',   label: 'Alfie',   gender: 'male',   accent: 'British',  description: 'Forward & clear',              engine: 'phonon' },
+];
+
+export const PHONON_EXTRA_VOICES: KokoroVoice[] = [
+  { id: 'phonon_Hadley',   label: 'Hadley',   gender: 'female', accent: 'American', description: 'Even-toned & kind',       engine: 'phonon' },
+  { id: 'phonon_Delia',    label: 'Delia',    gender: 'female', accent: 'American', description: 'Low & grounded',          engine: 'phonon' },
+  { id: 'phonon_Micah',    label: 'Micah',    gender: 'male',   accent: 'American', description: 'Buoyant & high energy',   engine: 'phonon' },
+  { id: 'phonon_Trevor',   label: 'Trevor',   gender: 'male',   accent: 'American', description: 'Warm mid-low core',       engine: 'phonon' },
+  { id: 'phonon_Preston',  label: 'Preston',  gender: 'male',   accent: 'American', description: 'Focused & steady',        engine: 'phonon' },
+  { id: 'phonon_Sterling', label: 'Sterling', gender: 'male',   accent: 'American', description: 'Warm theatrical flair',   engine: 'phonon' },
+  { id: 'phonon_Freya',    label: 'Freya',    gender: 'female', accent: 'British',  description: 'Bright & confident',      engine: 'phonon' },
+  { id: 'phonon_Pippa',    label: 'Pippa',    gender: 'female', accent: 'British',  description: 'Upbeat & enthusiastic',   engine: 'phonon' },
+  { id: 'phonon_Hugh',     label: 'Hugh',     gender: 'male',   accent: 'British',  description: 'Soft & conversational',   engine: 'phonon' },
+  { id: 'phonon_Edwin',    label: 'Edwin',    gender: 'male',   accent: 'British',  description: 'Firm & articulate',       engine: 'phonon' },
+];
+
+export const ALL_PHONON_VOICES: KokoroVoice[] = [...PHONON_VOICES, ...PHONON_EXTRA_VOICES];
 
 export const KOKORO_VOICES: KokoroVoice[] = [
   { id: 'af_heart',   label: 'Heart',   gender: 'female', accent: 'American', emoji: '❤️' },
@@ -93,21 +121,38 @@ export async function ensureKokoroServer(): Promise<boolean> {
 }
 
 /**
- * Clean markdown symbols, emojis, and decorative icons from text so it reads naturally.
- * Emojis and checkmarks (😊, ✅, ❌, etc.) remain visually in the chat UI,
- * but are stripped here so TTS engines never read out "smiling face" or "white heavy check mark".
+ * Regex matching a Sources / Resources / References / Citations section header
+ * either at the start of a buffer (after previous sentences were drained) or after a newline.
+ */
+const SOURCES_SECTION_REGEX =
+  /(?:^|\n)\s*(?:(?:#{1,6}\s*|\*{1,2}\s*)(?:Sources|Resources|References|Source Links|Citations)\b|(?:Sources|Resources|References|Source Links|Citations)\s*(?::|\n|$))/i;
+
+/**
+ * Clean markdown symbols, emojis, sources sections, and decorative icons from text so it reads naturally.
+ * Sources and emojis remain visually in the chat UI,
+ * but are stripped here so TTS engines never read out source links or symbols.
  */
 export function cleanTextForSpeech(text: string): string {
-  // If the text is purely a Sources / Resources heading or bullet point, skip speaking
-  if (/^(?:#+\s*)?(?:Sources|Resources|References|Source Links|Citations)[\s:]*$/i.test(text.trim())) {
+  // Strip any Sources / Resources / References / Citations heading and everything after it
+  let preCleaned = text.replace(
+    /(?:^|\n)\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:Sources|Resources|References|Source Links|Citations)\s*\*{0,2}:?\s*(?:\n[\s\S]*)?$/i,
+    ''
+  );
+  // Strip any individual source bullet lines like "- [Title](https://...)" or "1. [Title](https://...)"
+  preCleaned = preCleaned.replace(
+    /^\s*(?:[-*•+]|\d+[.)])\s*\[[^\]]+\]\(https?:\/\/[^)]+\)[^\n]*$/gim,
+    ''
+  );
+
+  const trimmedPre = preCleaned.trim();
+  if (!trimmedPre) {
     return '';
   }
-  // If text is a source list entry like "1. [Title](url)" or "- [Title](url)" or purely a URL, skip speaking
-  if (/^[-*0-9.]+\s*\[[^\]]+\]\(https?:\/\/[^)]+\)/i.test(text.trim()) || /^https?:\/\/\S+$/i.test(text.trim())) {
+  if (/^https?:\/\/\S+$/i.test(trimmedPre)) {
     return '';
   }
 
-  let cleaned = text
+  let cleaned = preCleaned
     .replace(/<tool_call>[\s\S]*?<\/tool_call>/gi, '') // Strip raw tool calls
     .replace(/<[^>]+>/g, ' ')                          // Strip HTML tags (<br>, <span>, etc.)
     .replace(/```[\s\S]*?```/g, '')                    // Remove code blocks
@@ -147,9 +192,11 @@ export function cleanTextForSpeech(text: string): string {
   return cleaned;
 }
 
+let _previewGeneration = 0;
+
 /**
- * Speak text using Kokoro Neural TTS.
- * Falls back to native OS speech (say / SAPI) if the Kokoro server is not yet ready.
+ * Speak text using local Neural TTS (Kokoro / Phonon).
+ * Only falls back to native OS speech if the local server is unreachable (never on cancel/stop).
  */
 export async function kokoroSpeak(
   text: string,
@@ -162,13 +209,20 @@ export async function kokoroSpeak(
   try {
     useVoiceStore.getState().setIsSpeaking(true);
     tauriApi.setAiSpeaking(true).catch(() => {});
-    // Try native Kokoro server first
     await tauriApi.kokoroSpeak(clean, voiceId, rate);
     notifyState('ready');
   } catch (err) {
-    console.warn('[Kokoro TTS] Local server not reachable, falling back to OS speech:', err);
+    const errMsg = String(err || '');
+    if (/tts-cancelled|tts-held/i.test(errMsg)) {
+      return;
+    }
+    const isServerUnreachable = /error sending request|connection refused|tcp connect|connect error|failed to connect/i.test(errMsg);
+    if (!isServerUnreachable || voiceId.startsWith('phonon_')) {
+      console.warn('[Neural TTS] Playback aborted or failed (skipping OS say fallback):', errMsg);
+      return;
+    }
+    console.warn('[Neural TTS] Local server unreachable, falling back to OS speech:', err);
     notifyState('error', 'Using system voice fallback');
-    // Graceful fallback to OS TTS
     await tauriApi.speakText(clean, rate, voiceId);
   } finally {
     useVoiceStore.getState().setIsSpeaking(false);
@@ -183,11 +237,23 @@ export async function kokoroPreview(
   voiceId: string = DEFAULT_KOKORO_VOICE,
   rate: number = 1.0
 ): Promise<void> {
+  const myGen = ++_previewGeneration;
   try {
     await tauriApi.kokoroPreview(voiceId, rate);
   } catch (err) {
-    console.warn('[Kokoro Preview] Fallback preview:', err);
-    const voice = KOKORO_VOICES.find(v => v.id === voiceId);
+    const errMsg = String(err || '');
+    if (_previewGeneration !== myGen || /tts-cancelled|tts-held/i.test(errMsg)) {
+      return;
+    }
+    const isServerUnreachable = /error sending request|connection refused|tcp connect|connect error|failed to connect/i.test(errMsg);
+    if (!isServerUnreachable || voiceId.startsWith('phonon_')) {
+      console.warn('[TTS Preview] Preview stopped or failed (no OS say fallback):', errMsg);
+      return;
+    }
+    console.warn('[TTS Preview] Local server unreachable, falling back to OS speech:', err);
+    const voice =
+      KOKORO_VOICES.find(v => v.id === voiceId) ||
+      ALL_PHONON_VOICES.find(v => v.id === voiceId);
     const phrase = `Hi, I'm ${voice?.label ?? 'your assistant'}. How can I help you today?`;
     await tauriApi.speakText(phrase, rate, voiceId);
   }
@@ -197,6 +263,7 @@ export async function kokoroPreview(
  * Stop any currently playing audio immediately.
  */
 export function kokoroStop(): void {
+  _previewGeneration++;
   speechQueue.stop();
   tauriApi.stopSpeaking().catch(() => {});
   tauriApi.setAiSpeaking(false).catch(() => {});
@@ -211,9 +278,11 @@ export function kokoroStop(): void {
  * If abortChat is true, notifies chat to cancel streaming.
  */
 export function interruptAiSpeech(abortChat = false): void {
+  _previewGeneration++;
   speechQueue.stop();
   tauriApi.stopSpeaking().catch(() => {});
   tauriApi.setAiSpeaking(false).catch(() => {});
+  tauriApi.setHandsfreeTtsHold(false).catch(() => {});
   try {
     useVoiceStore.getState().setIsSpeaking(false);
   } catch {}
@@ -230,12 +299,59 @@ export function preloadKokoroEngine(): void {
 }
 
 /**
+ * Detects pure conversational stop/interruption phrases spoken while barging in over the AI
+ * (e.g. "stop", "wait", "hold on", "quiet", "never mind") so the AI stops talking and
+ * listens immediately instead of generating a new reply.
+ */
+export function isConversationalStopPhrase(text: string): boolean {
+  const clean = (text || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^[.,!?;:\s]+|[.,!?;:\s]+$/g, '');
+  if (!clean) return false;
+  return /^(?:(?:hey\s+|ok(?:ay)?\s+|please\s+|morfeus\s+)*(?:stop|stop\s+talking|stop\s+speaking|wait|wait\s+a\s+second|wait\s+a\s+sec|hold\s+on|hold\s+up|quiet|be\s+quiet|silence|hush|shut\s+up|never\s*mind|cancel|pause|enough|that'?s\s+enough|alright\s+stop|all\s+right\s+stop))$/.test(
+    clean
+  );
+}
+
+/**
+ * Secondary belt-and-suspenders echo guard for Hands-Free barge-in:
+ * If a barge-in transcript is very short (1-4 words), is NOT a conversational stop phrase,
+ * and every word matches what Morfeus was *just* speaking aloud, treat it as residual
+ * speaker bleed so the AI never answers its own voice.
+ */
+export function isLikelySelfEcho(transcript: string, recentlySpoken: string): boolean {
+  if (!transcript || !recentlySpoken) return false;
+  if (isConversationalStopPhrase(transcript)) return false;
+
+  const tokenize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9\s']/g, ' ')
+      .split(/\s+/)
+      .map((w) => w.replace(/^'+|'+$/g, ''))
+      .filter((w) => w.length >= 2);
+
+  const txWords = tokenize(transcript);
+  if (txWords.length === 0 || txWords.length > 4) return false;
+
+  const aiWords = new Set(tokenize(recentlySpoken));
+  if (aiWords.size === 0) return false;
+
+  return txWords.every((w) => aiWords.has(w));
+}
+
+/**
  * Sentence-streaming speech queue for near-zero latency voice playback.
  * Synthesizes and plays sentence by sentence as tokens arrive from the LLM.
+ * Supports instant pause/resume for Hands-Free human barge-in & false-alarm recovery.
  */
 export class SpeechQueue {
   private queue: string[] = [];
   private isProcessing = false;
+  private paused = false;
+  private currentSentence: string | null = null;
+  private recentlySpoken = '';
   private voice: string;
   private rate: number;
   private aborted = false;
@@ -268,12 +384,19 @@ export class SpeechQueue {
     this.textBuffer += token;
 
     // Detect if model transitioned into the Sources/Resources/References section
-    const resourcesIndex = this.textBuffer.search(/\n(?:\s*[-*#]+\s*)?(?:Sources|Resources|References|Source Links|Citations):?/i);
+    // (works whether preceded by a newline OR at index 0 right after the previous sentence was drained)
+    const resourcesIndex = this.textBuffer.search(SOURCES_SECTION_REGEX);
     if (resourcesIndex !== -1) {
       // Discard text from sources onwards for speech
       this.textBuffer = this.textBuffer.slice(0, resourcesIndex);
       this.reachedResources = true;
       this.extractSentences(true);
+      return;
+    }
+
+    // Also hold back if the buffer currently looks like a partial heading (e.g. "### " or "### Sour")
+    // so we don't accidentally flush "###" or a half-streamed "Sources" heading before the word finishes.
+    if (/^\s*(?:#{1,6}\s*|\*{1,2}\s*)?(?:s(?:o(?:u(?:r(?:c(?:e(?:s)?)?)?)?)?)?|r(?:e(?:s(?:o(?:u(?:r(?:c(?:e(?:s)?)?)?)?)?)?|f(?:e(?:r(?:e(?:n(?:c(?:e(?:s)?)?)?)?)?)?)?)?)?)?$/i.test(this.textBuffer)) {
       return;
     }
 
@@ -379,13 +502,57 @@ export class SpeechQueue {
     const clean = cleanTextForSpeech(text);
     if (!clean || clean.length < 2) return;
     this.queue.push(clean);
-    if (!this.isProcessing) {
+    if (!this.isProcessing && !this.paused) {
       this.processQueue();
     }
   }
 
+  /**
+   * Immediately pause playback (used when Hands-Free detects human barge-in).
+   * Preserves the interrupted sentence & remaining queue so `resume()` can
+   * pick right back up if the barge-in turns out to be a false alarm (cough/noise).
+   */
+  public pause() {
+    if (this.paused || this.aborted) return;
+    this.paused = true;
+    this.generation++;
+    this.isProcessing = false;
+    if (this.currentSentence) {
+      this.queue.unshift(this.currentSentence);
+      this.currentSentence = null;
+    }
+    try {
+      useVoiceStore.getState().setIsSpeaking(false);
+      tauriApi.setAiSpeaking(false).catch(() => {});
+    } catch {}
+    tauriApi.stopSpeaking().catch(() => {});
+  }
+
+  /**
+   * Resume a paused speech queue (e.g. after a barge-in false alarm).
+   */
+  public resume() {
+    if (!this.paused || this.aborted) return;
+    this.paused = false;
+    tauriApi.setHandsfreeTtsHold(false).catch(() => {});
+    if (this.queue.length > 0) {
+      this.processQueue();
+    } else if (this.isFlushed) {
+      this.isFlushed = false;
+      this.notifyPlaybackComplete();
+    }
+  }
+
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public getRecentlySpoken(): string {
+    return this.recentlySpoken;
+  }
+
   private async processQueue() {
-    if (this.isProcessing || this.aborted) return;
+    if (this.isProcessing || this.aborted || this.paused) return;
     this.isProcessing = true;
     const currentGen = this.generation;
     try {
@@ -393,32 +560,90 @@ export class SpeechQueue {
       tauriApi.setAiSpeaking(true).catch(() => {});
     } catch {}
 
-    while (this.queue.length > 0 && !this.aborted && this.generation === currentGen) {
+    while (this.queue.length > 0 && !this.aborted && !this.paused && this.generation === currentGen) {
       const sentence = this.queue.shift();
       if (!sentence) continue;
+      this.currentSentence = sentence;
+      this.recentlySpoken = `${this.recentlySpoken} ${sentence}`.trim().slice(-240);
 
       try {
         await tauriApi.kokoroSpeak(sentence, this.voice, this.rate);
+        if (this.generation === currentGen) {
+          this.currentSentence = null;
+        }
       } catch (err) {
-        if (this.aborted || this.generation !== currentGen) return;
-        console.warn('[SpeechQueue] Kokoro speak failed, fallback to native:', err);
+        const errMsg = String(err || '');
+        if (/tts-held/i.test(errMsg)) {
+          // Rust Hands-Free engine held TTS because the user is speaking.
+          // Re-queue sentence and pause cleanly without falling back to OS `say`.
+          if (!this.aborted && this.generation === currentGen) {
+            this.queue.unshift(sentence);
+            this.currentSentence = null;
+            this.paused = true;
+            this.isProcessing = false;
+          }
+          try {
+            useVoiceStore.getState().setIsSpeaking(false);
+            tauriApi.setAiSpeaking(false).catch(() => {});
+          } catch {}
+          return;
+        }
+        if (/tts-cancelled/i.test(errMsg) || this.aborted || this.paused || this.generation !== currentGen) {
+          // Playback was explicitly stopped/cancelled — exit cleanly without advancing or falling back to `say`!
+          if (this.generation === currentGen) {
+            this.currentSentence = null;
+            this.isProcessing = false;
+          }
+          try {
+            useVoiceStore.getState().setIsSpeaking(false);
+            tauriApi.setAiSpeaking(false).catch(() => {});
+          } catch {}
+          return;
+        }
+        const isServerUnreachable = /error sending request|connection refused|tcp connect|connect error|failed to connect/i.test(errMsg);
+        if (!isServerUnreachable || this.voice.startsWith('phonon_')) {
+          console.warn('[SpeechQueue] Neural TTS error (skipping OS say fallback so a second voice never overlaps):', errMsg);
+          if (this.generation === currentGen) {
+            this.currentSentence = null;
+          }
+          continue;
+        }
+        console.warn('[SpeechQueue] Local TTS server unreachable, falling back to OS speech:', err);
         try {
           await tauriApi.speakText(sentence, this.rate, this.voice);
-        } catch { /* ignore */ }
+          if (this.generation === currentGen) {
+            this.currentSentence = null;
+          }
+        } catch (fallbackErr) {
+          if (/tts-held/i.test(String(fallbackErr || ''))) {
+            if (!this.aborted && this.generation === currentGen) {
+              this.queue.unshift(sentence);
+              this.currentSentence = null;
+              this.paused = true;
+              this.isProcessing = false;
+            }
+            try {
+              useVoiceStore.getState().setIsSpeaking(false);
+              tauriApi.setAiSpeaking(false).catch(() => {});
+            } catch {}
+            return;
+          }
+        }
       }
 
-      if (this.aborted || this.generation !== currentGen) break;
+      if (this.aborted || this.paused || this.generation !== currentGen) break;
     }
 
     if (this.generation === currentGen) {
       this.isProcessing = false;
+      this.currentSentence = null;
       try {
         useVoiceStore.getState().setIsSpeaking(false);
         tauriApi.setAiSpeaking(false).catch(() => {});
       } catch {}
     }
 
-    if (this.isFlushed && this.queue.length === 0 && !this.aborted && this.generation === currentGen) {
+    if (this.isFlushed && this.queue.length === 0 && !this.aborted && !this.paused && this.generation === currentGen) {
       this.isFlushed = false;
       this.notifyPlaybackComplete();
     }
@@ -427,6 +652,8 @@ export class SpeechQueue {
   public stop() {
     this.generation++;
     this.aborted = true;
+    this.paused = false;
+    this.currentSentence = null;
     this.isFlushed = false;
     this.reachedResources = false;
     this.hasEmittedFirstChunk = false;
@@ -443,6 +670,9 @@ export class SpeechQueue {
   public reset() {
     this.generation++;
     this.aborted = false;
+    this.paused = false;
+    this.currentSentence = null;
+    this.recentlySpoken = '';
     this.isFlushed = false;
     this.reachedResources = false;
     this.hasEmittedFirstChunk = false;

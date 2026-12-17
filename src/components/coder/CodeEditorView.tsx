@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect, KeyboardEvent } from 'react';
+import React, { useState, useRef, useEffect, useCallback, KeyboardEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Play,
@@ -14,7 +14,6 @@ import {
   Plus,
   Code2,
   Sparkles,
-  FolderOpen,
   Boxes,
   FileJson,
   FileSpreadsheet,
@@ -22,11 +21,19 @@ import {
   FileCode2,
   FileText,
   File,
+  Globe,
+  RefreshCw,
+  Square,
+  Send,
+  ChevronUp,
+  ChevronDown,
 } from 'lucide-react';
 import { useCanvasStore } from '@/stores/canvasStore';
 import { useProjectStore, projectNameFromPath } from '@/stores/projectStore';
 import { tauriApi } from '@/lib/tauri';
 import { cn } from '@/lib/utils';
+
+type ManagedProcessItem = Awaited<ReturnType<typeof tauriApi.listBackgroundProcesses>>[number];
 
 export const CodeEditorView: React.FC = () => {
   const {
@@ -36,6 +43,12 @@ export const CodeEditorView: React.FC = () => {
     originalCode,
     isModified,
     showDiff,
+    showPreview,
+    previewUrl,
+    previewRefreshKey,
+    cursorLine,
+    selectedText,
+    selectionRange,
     consoleOutput,
     isExecuting,
     openTabs,
@@ -43,6 +56,12 @@ export const CodeEditorView: React.FC = () => {
     switchTab,
     closeTab,
     toggleDiff,
+    togglePreview,
+    setShowPreview,
+    setPreviewUrl,
+    refreshPreview,
+    setCursorAndSelection,
+    setConsoleOutput,
     clearConsole,
     saveCurrentFile,
     runCurrentCode,
@@ -54,11 +73,97 @@ export const CodeEditorView: React.FC = () => {
 
   const [copied, setCopied] = useState(false);
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
+  const [urlInput, setUrlInput] = useState(previewUrl || 'http://localhost:3000');
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [drawerTab, setDrawerTab] = useState<'terminal' | 'servers'>('terminal');
+  const [terminalCmd, setTerminalCmd] = useState('');
+  const [isRunningCmd, setIsRunningCmd] = useState(false);
+  const [bgProcesses, setBgProcesses] = useState<ManagedProcessItem[]>([]);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const lineNumbersRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (previewUrl) {
+      setUrlInput(previewUrl);
+    }
+  }, [previewUrl]);
+
+  useEffect(() => {
+    if (consoleOutput !== null) {
+      setDrawerOpen(true);
+      setDrawerTab('terminal');
+    }
+  }, [consoleOutput]);
+
+  const refreshProcesses = useCallback(async () => {
+    try {
+      const list = await tauriApi.listBackgroundProcesses();
+      setBgProcesses(list);
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    refreshProcesses();
+    const interval = setInterval(refreshProcesses, 4000);
+    return () => clearInterval(interval);
+  }, [refreshProcesses]);
+
   const lines = code.split('\n');
   const lineCount = lines.length;
+
+  const updateCursorAndSelection = () => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const start = el.selectionStart || 0;
+    const end = el.selectionEnd || 0;
+    const val = el.value || '';
+    const startLine = val.slice(0, start).split('\n').length;
+    if (end > start) {
+      const endLine = val.slice(0, end).split('\n').length;
+      const sel = val.slice(start, end);
+      setCursorAndSelection(startLine, sel, { startLine, endLine });
+    } else {
+      setCursorAndSelection(startLine, '', null);
+    }
+  };
+
+  const handleAskAgentSelection = () => {
+    const relName =
+      filePath && activeProjectPath && filePath.startsWith(activeProjectPath)
+        ? filePath.slice(activeProjectPath.length).replace(/^[/\\]/, '')
+        : filePath?.split(/[/\\]/).pop() || 'active-file';
+    const rangeTag = selectionRange
+      ? `@${relName}:L${selectionRange.startLine}-L${selectionRange.endLine} `
+      : `@${relName}:L${cursorLine} `;
+    window.dispatchEvent(
+      new CustomEvent('morfeus-insert-chat-context', {
+        detail: { text: rangeTag },
+      })
+    );
+  };
+
+  const handleRunTerminalInput = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const cmd = terminalCmd.trim();
+    if (!cmd || isRunningCmd) return;
+    setTerminalCmd('');
+    setIsRunningCmd(true);
+    setDrawerOpen(true);
+    setDrawerTab('terminal');
+    const prevOut = consoleOutput ? `${consoleOutput}\n\n` : '';
+    setConsoleOutput(`${prevOut}$ ${cmd}\nRunning...`);
+    try {
+      const res = await tauriApi.runTerminalCommand(cmd, activeProjectPath);
+      const out = [res.stdout?.trim(), res.stderr?.trim()].filter(Boolean).join('\n');
+      setConsoleOutput(`${prevOut}$ ${cmd}\n${out || (res.success ? '✅ Done' : `❌ Exit ${res.exit_code}`)}`);
+      useProjectStore.getState().refreshProject();
+      refreshProcesses();
+    } catch (err) {
+      setConsoleOutput(`${prevOut}$ ${cmd}\nError: ${String(err)}`);
+    } finally {
+      setIsRunningCmd(false);
+    }
+  };
 
   const handleCopy = async () => {
     try {
@@ -87,8 +192,19 @@ export const CodeEditorView: React.FC = () => {
     }
   };
 
-  // Support Tab key in editor textarea (2 spaces indentation)
+  // Support Tab key (2 spaces) and Cmd/Ctrl+S (Save) and Cmd/Ctrl+I (Ask Agent)
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      handleSave();
+      return;
+    }
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'i') {
+      e.preventDefault();
+      updateCursorAndSelection();
+      handleAskAgentSelection();
+      return;
+    }
     if (e.key === 'Tab') {
       e.preventDefault();
       const start = e.currentTarget.selectionStart;
@@ -224,6 +340,36 @@ export const CodeEditorView: React.FC = () => {
 
           {/* Action Toolbar Buttons */}
           <div className="flex items-center gap-1.5 flex-shrink-0">
+            {/* Antigravity Inline Selection Action: Ask Agent about selected lines */}
+            {selectedText.trim().length > 0 && selectionRange && (
+              <button
+                onClick={handleAskAgentSelection}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium bg-violet-600/25 text-violet-200 hover:bg-violet-600/40 border border-violet-500/40 transition-all shadow-sm"
+                title="Send selected lines to Agent Coder (⌘I / Ctrl+I)"
+              >
+                <Sparkles size={12} className="text-violet-300" />
+                <span>
+                  Ask Agent (L{selectionRange.startLine}
+                  {selectionRange.endLine !== selectionRange.startLine ? `–${selectionRange.endLine}` : ''})
+                </span>
+              </button>
+            )}
+
+            {/* Live Preview Toggle (for HTML or Localhost web apps) */}
+            <button
+              onClick={togglePreview}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium transition-all',
+                showPreview
+                  ? 'bg-sky-600/25 text-sky-300 border border-sky-500/40 shadow-sm'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/8 border border-transparent'
+              )}
+              title="Toggle built-in Live Web App & HTML Preview"
+            >
+              <Globe size={12} className={showPreview ? 'text-sky-400' : ''} />
+              <span>Preview</span>
+            </button>
+
             {/* Run Button */}
             <button
               onClick={runCurrentCode}
@@ -234,7 +380,7 @@ export const CodeEditorView: React.FC = () => {
                   ? 'bg-zinc-800 text-zinc-500 cursor-not-allowed'
                   : 'bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30 border border-emerald-500/30'
               )}
-              title="Run code in this file (Python / Shell / Preview)"
+              title="Run code in this file (Python / Node / Shell / HTML Preview)"
             >
               {isExecuting ? (
                 <Loader2 size={12} className="animate-spin" />
@@ -254,7 +400,7 @@ export const CodeEditorView: React.FC = () => {
                     ? 'bg-indigo-600 text-white hover:bg-indigo-500 shadow-sm shadow-indigo-600/30'
                     : 'text-zinc-400 hover:text-white hover:bg-white/8'
                 )}
-                title="Save changes to disk"
+                title="Save changes to disk (⌘S)"
               >
                 <Save size={12} />
                 <span>Save</span>
@@ -277,6 +423,23 @@ export const CodeEditorView: React.FC = () => {
                 <span className="hidden sm:inline">Diff</span>
               </button>
             )}
+
+            {/* Terminal Drawer Toggle */}
+            <button
+              onClick={() => setDrawerOpen((prev) => !prev)}
+              className={cn(
+                'flex items-center gap-1 px-2 py-1 rounded-md text-xs transition-colors',
+                drawerOpen
+                  ? 'bg-emerald-600/20 text-emerald-300 border border-emerald-500/30'
+                  : 'text-zinc-400 hover:text-white hover:bg-white/8'
+              )}
+              title="Toggle Integrated Terminal & Running Servers Drawer"
+            >
+              <Terminal size={13} />
+              {bgProcesses.filter((p) => p.running).length > 0 && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              )}
+            </button>
 
             {/* Copy Button */}
             <button
@@ -381,7 +544,13 @@ export const CodeEditorView: React.FC = () => {
             <textarea
               ref={textareaRef}
               value={code}
-              onChange={(e) => setCode(e.target.value)}
+              onChange={(e) => {
+                setCode(e.target.value);
+                updateCursorAndSelection();
+              }}
+              onSelect={updateCursorAndSelection}
+              onClick={updateCursorAndSelection}
+              onKeyUp={updateCursorAndSelection}
               onScroll={handleScroll}
               onKeyDown={handleKeyDown}
               spellCheck={false}
@@ -390,33 +559,168 @@ export const CodeEditorView: React.FC = () => {
             />
           </div>
         )}
+
+        {/* Antigravity Built-in Live Web App & HTML Preview Sidecar */}
+        {showPreview && (
+          <div
+            className={cn(
+              'flex flex-col bg-zinc-900 border-l border-white/10 overflow-hidden',
+              hasOpenFile ? 'w-1/2 min-w-[320px]' : 'flex-1'
+            )}
+          >
+            {/* Preview Browser Address Bar */}
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 bg-zinc-950 border-b border-white/8 text-xs">
+              <Globe size={13} className="text-sky-400 flex-shrink-0" />
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const clean = urlInput.trim();
+                  if (clean) {
+                    setPreviewUrl(clean.startsWith('http') ? clean : `http://${clean}`);
+                  } else {
+                    setPreviewUrl(null);
+                  }
+                }}
+                className="flex-1 min-w-0"
+              >
+                <input
+                  type="text"
+                  value={urlInput}
+                  onChange={(e) => setUrlInput(e.target.value)}
+                  placeholder="http://localhost:3000 (or leave empty for HTML buffer preview)"
+                  className="w-full px-2 py-0.5 rounded bg-zinc-900 border border-white/10 text-[11px] font-mono text-zinc-200 outline-none focus:border-sky-500/50"
+                />
+              </form>
+              {language === 'html' && previewUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewUrl(null);
+                    setUrlInput('');
+                  }}
+                  className="px-1.5 py-0.5 rounded bg-white/5 hover:bg-white/10 text-[10px] text-zinc-300"
+                  title="Preview open HTML buffer directly"
+                >
+                  HTML Buffer
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={refreshPreview}
+                className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/8"
+                title="Reload preview"
+              >
+                <RefreshCw size={12} />
+              </button>
+              {previewUrl && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    tauriApi.runTerminalCommand(`open "${previewUrl}" 2>/dev/null || xdg-open "${previewUrl}" 2>/dev/null`).catch(() => {});
+                  }}
+                  className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/8"
+                  title="Open in system browser"
+                >
+                  <ExternalLink size={12} />
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setShowPreview(false)}
+                className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/8"
+                title="Close preview"
+              >
+                <X size={12} />
+              </button>
+            </div>
+
+            {/* Iframe Surface */}
+            <div className="flex-1 bg-white relative">
+              {previewUrl ? (
+                <iframe
+                  key={`${previewUrl}-${previewRefreshKey}`}
+                  src={previewUrl}
+                  title="Live Web App Preview"
+                  className="w-full h-full border-0"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+                />
+              ) : (
+                <iframe
+                  key={`srcdoc-${previewRefreshKey}`}
+                  srcDoc={
+                    language === 'html'
+                      ? code
+                      : `<!DOCTYPE html><html><body style="font-family:sans-serif;padding:2rem;color:#333"><h3>Live Preview</h3><p>Enter a running server URL above (e.g. <code>http://localhost:3000</code>) or open an <code>.html</code> file to preview it directly.</p></body></html>`
+                  }
+                  title="HTML Buffer Preview"
+                  className="w-full h-full border-0"
+                  sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals"
+                />
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
-      {/* 4. Collapsible Execution Console Drawer (Bottom) */}
+      {/* 4. Antigravity Auxiliary Bottom Drawer: Interactive Terminal & Background Servers */}
       <AnimatePresence>
-        {consoleOutput !== null && (
+        {drawerOpen && (
           <motion.div
             initial={{ height: 0, opacity: 0 }}
-            animate={{ height: 160, opacity: 1 }}
+            animate={{ height: 195, opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.2 }}
             className="border-t border-white/10 bg-zinc-900/95 flex flex-col flex-shrink-0 overflow-hidden"
           >
-            {/* Console Header */}
-            <div className="flex items-center justify-between px-3 py-1.5 bg-black/40 border-b border-white/6">
-              <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-                <Terminal size={12} className="text-emerald-400" />
-                <span className="font-semibold text-zinc-200">Execution Output</span>
-              </div>
-              <div className="flex items-center gap-2">
+            {/* Drawer Header Tabs */}
+            <div className="flex items-center justify-between px-3 py-1 bg-black/50 border-b border-white/6">
+              <div className="flex items-center gap-3 text-xs">
                 <button
-                  onClick={clearConsole}
-                  className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                  type="button"
+                  onClick={() => setDrawerTab('terminal')}
+                  className={cn(
+                    'flex items-center gap-1.5 py-1 border-b-2 font-medium transition-colors',
+                    drawerTab === 'terminal'
+                      ? 'border-emerald-400 text-zinc-100'
+                      : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  )}
                 >
-                  Clear
+                  <Terminal size={12} className="text-emerald-400" />
+                  <span>Terminal</span>
                 </button>
                 <button
-                  onClick={clearConsole}
+                  type="button"
+                  onClick={() => {
+                    setDrawerTab('servers');
+                    refreshProcesses();
+                  }}
+                  className={cn(
+                    'flex items-center gap-1.5 py-1 border-b-2 font-medium transition-colors',
+                    drawerTab === 'servers'
+                      ? 'border-sky-400 text-zinc-100'
+                      : 'border-transparent text-zinc-500 hover:text-zinc-300'
+                  )}
+                >
+                  <Globe size={12} className="text-sky-400" />
+                  <span>Background Tasks</span>
+                  {bgProcesses.filter((p) => p.running).length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full text-[10px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      {bgProcesses.filter((p) => p.running).length}
+                    </span>
+                  )}
+                </button>
+              </div>
+              <div className="flex items-center gap-2">
+                {drawerTab === 'terminal' && consoleOutput && (
+                  <button
+                    onClick={clearConsole}
+                    className="text-[11px] text-zinc-500 hover:text-zinc-300 transition-colors"
+                  >
+                    Clear
+                  </button>
+                )}
+                <button
+                  onClick={() => setDrawerOpen(false)}
                   className="p-1 rounded text-zinc-500 hover:text-white transition-colors"
                 >
                   <X size={12} />
@@ -424,13 +728,114 @@ export const CodeEditorView: React.FC = () => {
               </div>
             </div>
 
-            {/* Console Logs */}
-            <pre className="flex-1 p-3 overflow-y-auto font-mono text-xs text-zinc-300 leading-relaxed whitespace-pre-wrap select-text">
-              {consoleOutput}
-            </pre>
+            {drawerTab === 'terminal' ? (
+              <div className="flex-1 flex flex-col min-h-0">
+                <pre className="flex-1 p-2.5 overflow-y-auto font-mono text-xs text-zinc-300 leading-relaxed whitespace-pre-wrap select-text">
+                  {consoleOutput || `Working directory: ${activeProjectPath || 'default'}\nType a command below (e.g. npm install, git status, python3 -m http.server 3000)...`}
+                </pre>
+                <form
+                  onSubmit={handleRunTerminalInput}
+                  className="flex items-center gap-2 px-3 py-1.5 bg-zinc-950 border-t border-white/8"
+                >
+                  <span className="text-emerald-400 font-mono text-xs select-none">$</span>
+                  <input
+                    type="text"
+                    value={terminalCmd}
+                    onChange={(e) => setTerminalCmd(e.target.value)}
+                    disabled={isRunningCmd}
+                    placeholder={`Run command in ${projectName}...`}
+                    className="flex-1 bg-transparent font-mono text-xs text-zinc-100 placeholder-zinc-600 outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!terminalCmd.trim() || isRunningCmd}
+                    className="px-2 py-0.5 rounded bg-emerald-600/20 text-emerald-300 hover:bg-emerald-600/30 disabled:opacity-40 text-[11px] font-medium flex items-center gap-1"
+                  >
+                    {isRunningCmd ? <Loader2 size={11} className="animate-spin" /> : <Send size={11} />}
+                    <span>Run</span>
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="flex-1 p-2.5 overflow-y-auto space-y-1.5 font-mono text-xs">
+                {bgProcesses.length === 0 ? (
+                  <div className="text-zinc-500 py-4 text-center font-sans">
+                    No managed background processes currently registered.
+                  </div>
+                ) : (
+                  bgProcesses.map((proc) => (
+                    <div
+                      key={proc.id}
+                      className="flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950/80 border border-white/6"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={cn(
+                            'w-2 h-2 rounded-full flex-shrink-0',
+                            proc.running ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'
+                          )}
+                        />
+                        <span className="font-semibold text-zinc-200">{proc.id}</span>
+                        <span className="text-zinc-400 truncate max-w-[260px]" title={proc.command}>
+                          {proc.command}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0">
+                        {proc.running && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await tauriApi.killBackgroundProcess(proc.id);
+                              refreshProcesses();
+                            }}
+                            className="px-2 py-0.5 rounded bg-red-500/20 text-red-300 hover:bg-red-500/30 text-[10px] flex items-center gap-1"
+                          >
+                            <Square size={9} className="fill-current" />
+                            <span>Stop</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Bottom IDE Status Bar */}
+      <div className="flex items-center justify-between px-3 py-1 bg-zinc-950 border-t border-white/6 text-[10px] font-mono text-zinc-500 flex-shrink-0">
+        <div className="flex items-center gap-3">
+          <span>
+            Ln {cursorLine}, Col 1
+            {selectionRange ? ` (${selectedText.length} chars selected)` : ''}
+          </span>
+          <span>{language.toUpperCase()}</span>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setDrawerOpen((prev) => !prev);
+              setDrawerTab('terminal');
+            }}
+            className="hover:text-zinc-300 flex items-center gap-1 transition-colors"
+          >
+            <Terminal size={10} />
+            <span>Terminal</span>
+            {drawerOpen ? <ChevronDown size={10} /> : <ChevronUp size={10} />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowPreview(!showPreview, previewUrl || 'http://localhost:3000')}
+            className="hover:text-sky-300 flex items-center gap-1 transition-colors"
+          >
+            <Globe size={10} />
+            <span>localhost:3000</span>
+          </button>
+        </div>
+      </div>
     </div>
   );
 };

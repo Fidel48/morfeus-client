@@ -88,6 +88,37 @@ export const tauriApi = {
     }
   },
 
+  async startHandsfreeSession(sensitivity?: 'low' | 'normal' | 'high'): Promise<void> {
+    if (isTauri) {
+      return tauriInvoke('start_handsfree_session', { sensitivity: sensitivity ?? 'normal' });
+    }
+  },
+
+  async stopHandsfreeSession(): Promise<void> {
+    if (isTauri) {
+      return tauriInvoke('stop_handsfree_session');
+    }
+  },
+
+  async setHandsfreeTtsHold(hold: boolean): Promise<void> {
+    if (isTauri) {
+      return tauriInvoke('set_handsfree_tts_hold', { hold });
+    }
+  },
+
+  async setHandsfreeSensitivity(sensitivity: 'low' | 'normal' | 'high'): Promise<void> {
+    if (isTauri) {
+      return tauriInvoke('set_handsfree_sensitivity', { sensitivity });
+    }
+  },
+
+  async isHandsfreeActive(): Promise<boolean> {
+    if (isTauri) {
+      return tauriInvoke<boolean>('is_handsfree_active');
+    }
+    return false;
+  },
+
   async speakText(text: string, rate: number = 1.0, voiceId?: string): Promise<void> {
     if (isTauri) {
       return tauriInvoke('speak_text', { text, rate, voiceId });
@@ -151,6 +182,40 @@ export const tauriApi = {
       return tauriInvoke<boolean>('start_kokoro_server');
     }
     return false;
+  },
+
+  async getTtsEnginesStatus(): Promise<{
+    kokoro_ready: boolean;
+    phonon_available: boolean;
+    phonon_installed: boolean;
+    phonon_loaded: boolean;
+  }> {
+    if (isTauri) {
+      return tauriInvoke('get_tts_engines_status');
+    }
+    return {
+      kokoro_ready: false,
+      phonon_available: false,
+      phonon_installed: false,
+      phonon_loaded: false,
+    };
+  },
+
+  async installPhononVoices(): Promise<{
+    kokoro_ready: boolean;
+    phonon_available: boolean;
+    phonon_installed: boolean;
+    phonon_loaded: boolean;
+  }> {
+    if (isTauri) {
+      return tauriInvoke('install_phonon_voices');
+    }
+    return {
+      kokoro_ready: false,
+      phonon_available: false,
+      phonon_installed: false,
+      phonon_loaded: false,
+    };
   },
 
   /** Synthesize and speak text using local Kokoro neural TTS (afplay native audio) */
@@ -314,14 +379,14 @@ export const tauriApi = {
     return tauriInvoke('mcp_import_claude_desktop');
   },
 
-  /** Run an inline Python code snippet. Returns stdout, stderr, exit_code, success. */
-  async runPythonCode(code: string): Promise<{ stdout: string; stderr: string; exit_code: number; success: boolean }> {
-    return tauriInvoke('run_python_code', { code });
+  /** Run an inline Python code snippet. Optional cwd runs it inside a project folder. Returns stdout, stderr, exit_code, success. */
+  async runPythonCode(code: string, cwd?: string | null): Promise<{ stdout: string; stderr: string; exit_code: number; success: boolean }> {
+    return tauriInvoke('run_python_code', { code, cwd: cwd ?? null });
   },
 
-  /** Run a Python script at a given absolute file path. Returns stdout, stderr, exit_code, success. */
-  async runPythonFile(path: string): Promise<{ stdout: string; stderr: string; exit_code: number; success: boolean }> {
-    return tauriInvoke('run_python_file', { path });
+  /** Run a Python script at a given absolute file path. Optional cwd runs it inside a project folder. Returns stdout, stderr, exit_code, success. */
+  async runPythonFile(path: string, cwd?: string | null): Promise<{ stdout: string; stderr: string; exit_code: number; success: boolean }> {
+    return tauriInvoke('run_python_file', { path, cwd: cwd ?? null });
   },
 
   /** Install Python packages via pip (space-separated: "requests pandas lxml"). */
@@ -355,7 +420,7 @@ export const tauriApi = {
     id: string,
     command: string,
     cwd?: string | null
-  ): Promise<{ id: string; command: string; cwd?: string; running: boolean; pid?: number; started_at: number }> {
+  ): Promise<{ id: string; command: string; cwd?: string; running: boolean; pid?: number; started_at: number; initial_logs?: string }> {
     return tauriInvoke('spawn_background_process', { id, command, cwd: cwd ?? null });
   },
 

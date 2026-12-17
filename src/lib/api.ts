@@ -322,13 +322,13 @@ export const WEB_TOOLS: ToolDefinition[] = [
     type: 'function',
     function: {
       name: 'write_to_file',
-      description: "Create a new file or overwrite an existing file with the provided content. Parent directories are created automatically if they do not exist.",
+      description: "Create a new file or overwrite an existing file with the provided content. Automatically creates parent directories. In Agent Coder mode, relative paths (e.g. 'index.html', 'src/App.tsx', 'server.py') automatically resolve into the active project workspace directory, and the file immediately opens in the editor.",
       parameters: {
         type: 'object',
         properties: {
           path: {
             type: 'string',
-            description: 'The absolute path to the file to create or overwrite.',
+            description: 'The file path (relative to the active project workspace root, e.g. "index.html" or "src/app.js", or an absolute path) to create or overwrite.',
           },
           content: {
             type: 'string',
@@ -749,7 +749,6 @@ export async function* streamChat(
   const isLocalServer = /^https?:\/\/(localhost|127\.|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(settings.base_url || '');
 
   const effectiveContext = resolveEffectiveContextLength(settings.model_id, settings.context_length);
-  const safeContextLength = Math.max(effectiveContext, 4096);
 
   // Auto Token Adjuster: Dynamically measure prompt token weight to calculate safe output headroom
   let estimatedPromptTokens = 0;
@@ -765,13 +764,29 @@ export async function* streamChat(
         }
       }
     }
-    if (m.tool_calls) {
-      estimatedPromptTokens += 60 * m.tool_calls.length;
+    const msgReasoning = (m as any).reasoning;
+    if (msgReasoning && typeof msgReasoning === 'string') {
+      estimatedPromptTokens += Math.ceil(msgReasoning.length / 3.8);
+    }
+    if (m.tool_calls && Array.isArray(m.tool_calls)) {
+      try {
+        estimatedPromptTokens += Math.ceil(JSON.stringify(m.tool_calls).length / 3.5) + 15 * m.tool_calls.length;
+      } catch {
+        estimatedPromptTokens += 60 * m.tool_calls.length;
+      }
     }
   }
   if (allTools.length > 0) {
-    estimatedPromptTokens += 40 * allTools.length;
+    try {
+      estimatedPromptTokens += Math.ceil(JSON.stringify(allTools).length / 3.8);
+    } catch {
+      estimatedPromptTokens += 40 * allTools.length;
+    }
   }
+
+  // Ensure the context window always has at least 4096 tokens of headroom above the prompt
+  // so multi-step tool turns never starve the model down to 0 generation tokens.
+  const safeContextLength = Math.max(effectiveContext, estimatedPromptTokens + 4096, 4096);
 
   // Reserve safety headroom so the model never clips the context ceiling
   const availableHeadroom = Math.max(1024, safeContextLength - estimatedPromptTokens - 256);

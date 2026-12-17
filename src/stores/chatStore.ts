@@ -174,7 +174,7 @@ export const useChatStore = create<ChatStore>()(
             streamingReasoning: '',
             streamingToolCalls: [],
             chatStatus: 'idle',
-            autoApprove: false,
+            autoApprove: get().chatMode === 'agent' && (get().autoApprove || Boolean(useSettingsStore.getState().settings.auto_approve_coder_tools)),
           });
         }
       },
@@ -306,7 +306,7 @@ export const useChatStore = create<ChatStore>()(
           isStreaming: false,
           abortController: null,
           chatStatus: 'idle',
-          autoApprove: false,
+          autoApprove: (conversation.mode === 'agent' || isAgent) && (get().autoApprove || Boolean(useSettingsStore.getState().settings.auto_approve_coder_tools)),
         });
         return conversation;
       },
@@ -347,7 +347,7 @@ export const useChatStore = create<ChatStore>()(
             streamingReasoning: '',
             streamingToolCalls: [],
             chatStatus: 'idle',
-            autoApprove: false,
+            autoApprove: get().chatMode === 'agent' && (get().autoApprove || Boolean(useSettingsStore.getState().settings.auto_approve_coder_tools)),
           });
           return;
         }

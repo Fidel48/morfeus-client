@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState, useCallback, useMemo, KeyboardEvent } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Send, Square, PanelRight, Loader2, Wrench, Paperclip, X, FileText, Image as ImageIcon, Sparkles, AlertTriangle, Check, Code2, Volume2, VolumeX, Atom, ChevronUp, RefreshCw, Settings, Search, UploadCloud, MessageSquare } from 'lucide-react';
+import { Send, Square, PanelRight, Loader2, Wrench, Paperclip, X, FileText, Image as ImageIcon, Sparkles, AlertTriangle, Check, Code2, Volume2, VolumeX, Atom, ChevronUp, RefreshCw, Settings, Search, UploadCloud, MessageSquare, ShieldCheck, AudioLines } from 'lucide-react';
 import { MessageBubble, StreamingMessage } from './MessageBubble';
 import { MessageErrorBoundary } from './MessageErrorBoundary';
 import { VoiceButton } from '@/components/voice/VoiceButton';
@@ -54,8 +54,12 @@ const StatusBadge: React.FC<StatusBadgeProps> = ({ status }) => {
 
 export const ChatWindow: React.FC = () => {
   const { messages, isStreaming, isCompacting, streamingContent, streamingReasoning, chatStatus, sendMessage, compactConversation, stopStreaming } = useChat();
-  const { rightPanelOpen, toggleRightPanel, chatMode, setChatMode, pendingApproval, activeConversationId } = useChatStore();
+  const { rightPanelOpen, toggleRightPanel, chatMode, setChatMode, pendingApproval, activeConversationId, autoApprove, setAutoApprove } = useChatStore();
   const isSpeaking = useVoiceStore((s) => s.isSpeaking);
+  const handsFreePhase = useVoiceStore((s) => s.handsFreePhase);
+  const handsFreeNotice = useVoiceStore((s) => s.handsFreeNotice);
+  const waveformData = useVoiceStore((s) => s.waveformData);
+  const [handsFreeSensitivity, setHandsFreeSensitivity] = useState<'normal' | 'high' | 'low'>('normal');
   const {
     settings,
     updateSettings,
@@ -69,11 +73,13 @@ export const ChatWindow: React.FC = () => {
   const [isModelMenuOpen, setIsModelMenuOpen] = useState(false);
   const [isContextPopoverOpen, setIsContextPopoverOpen] = useState(false);
   const [modelSearchQuery, setModelSearchQuery] = useState('');
+  const [projectFiles, setProjectFiles] = useState<string[]>([]);
+  const activeProjectPath = useProjectStore((s) => s.activeProjectPath);
   const modelMenuRef = useRef<HTMLDivElement>(null);
   const contextPopoverRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const handleSendRef = useRef<(overrideText?: string | React.MouseEvent) => Promise<void> | void>(() => {});
+  const handleSendRef = useRef<(overrideText?: string | React.MouseEvent, options?: { forceInterrupt?: boolean }) => Promise<void> | void>(() => {});
   const lastDropTimestampRef = useRef<number>(0);
 
   const isDeepSeekR1 = useCallback((id?: string) => {
@@ -165,14 +171,46 @@ export const ChatWindow: React.FC = () => {
       stopStreaming();
       interruptAiSpeech(false);
     };
+    const handleInsertContext = (ev: Event) => {
+      const customEv = ev as CustomEvent<{ text?: string }>;
+      const snippet = customEv.detail?.text;
+      if (snippet) {
+        setInput((prev) => (prev.trim() ? `${snippet}${prev}` : snippet));
+        setTimeout(() => textareaRef.current?.focus(), 20);
+      }
+    };
 
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('morfeus-interrupt-chat', handleInterruptEvent);
+    window.addEventListener('morfeus-insert-chat-context', handleInsertContext);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('morfeus-interrupt-chat', handleInterruptEvent);
+      window.removeEventListener('morfeus-insert-chat-context', handleInsertContext);
     };
   }, [isStreaming, stopStreaming]);
+
+  // Load workspace file names for @file autocomplete in Agent Coder
+  useEffect(() => {
+    if (!activeProjectPath || chatMode !== 'agent') {
+      setProjectFiles([]);
+      return;
+    }
+    let cancelled = false;
+    tauriApi
+      .listDirectory(activeProjectPath, false)
+      .then((items) => {
+        if (cancelled) return;
+        const names = items
+          .filter((it) => !it.name.startsWith('.') && it.name !== 'node_modules' && it.name !== 'target' && it.name !== 'dist')
+          .map((it) => (it.is_dir ? `${it.name}/` : it.name));
+        setProjectFiles(names);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectPath, chatMode, messages.length]);
 
   // Close model menu when clicking outside
   useEffect(() => {
@@ -269,18 +307,35 @@ export const ChatWindow: React.FC = () => {
 
 
 
-  const handleSend = useCallback(async (overrideText?: string | React.MouseEvent) => {
+  const handleSend = useCallback(async (overrideText?: string | React.MouseEvent, options?: { forceInterrupt?: boolean }) => {
     const textParam = typeof overrideText === 'string' ? overrideText : undefined;
     const rawText = textParam !== undefined ? textParam : input;
     const userText = rawText.trim();
+    const forceInterrupt = Boolean(options?.forceInterrupt);
     if (!userText && attachments.length === 0) return;
-    if (isStreaming || isParsing || isCompacting) return;
+    if ((!forceInterrupt && isStreaming) || isParsing || isCompacting) return;
 
     if (userText.toLowerCase() === '/compact') {
       setInput('');
       setAttachments([]);
       await compactConversation();
       return;
+    }
+
+    // Expand slash command shortcuts into structured Antigravity agent prompts
+    let expandedUserText = userText;
+    if (/^\/plan\b/i.test(userText)) {
+      const rest = userText.replace(/^\/plan\b/i, '').trim();
+      expandedUserText = `Create a clear, step-by-step architecture and implementation plan for: ${rest || 'the current project task'}. Inspect the workspace files first, outline the exact files and changes needed, and then implement them.`;
+    } else if (/^\/fix\b/i.test(userText)) {
+      const rest = userText.replace(/^\/fix\b/i, '').trim();
+      expandedUserText = `Inspect the active file and project workspace, diagnose any bugs or errors${rest ? ` (${rest})` : ''}, and apply the fix directly using replace_in_file or write_to_file.`;
+    } else if (/^\/run\b/i.test(userText)) {
+      const rest = userText.replace(/^\/run\b/i, '').trim();
+      expandedUserText = `Start and verify the local development server for this project${rest ? ` (${rest})` : ' on http://localhost:3000'} so I can preview and use the application.`;
+    } else if (/^\/review\b/i.test(userText)) {
+      const rest = userText.replace(/^\/review\b/i, '').trim();
+      expandedUserText = `Review the code in this workspace${rest ? ` (${rest})` : ''} for bugs, edge cases, security issues, and UI/UX improvements, and summarize your findings.`;
     }
 
     if (!activeModelName) {
@@ -445,7 +500,7 @@ export const ChatWindow: React.FC = () => {
 
       setIsParsing(false);
 
-      const questionText = userText || 'Please analyze the attached file(s).';
+      const questionText = expandedUserText || 'Please analyze the attached file(s).';
       
       // Clean display text for the UI chat bubble
       const imageDisplays = currentAttachments
@@ -488,8 +543,17 @@ export const ChatWindow: React.FC = () => {
           apiContent: finalPrompt
         }));
       }
+    } else if (expandedUserText !== userText) {
+      await sendMessage(
+        JSON.stringify({
+          __system_payload: true,
+          displayContent: userText,
+          apiContent: expandedUserText,
+        }),
+        forceInterrupt ? { forceInterrupt: true } : undefined
+      );
     } else {
-      await sendMessage(userText);
+      await sendMessage(userText, forceInterrupt ? { forceInterrupt: true } : undefined);
     }
   }, [input, isStreaming, isParsing, isCompacting, sendMessage, compactConversation, attachments, activeModelName]);
 
@@ -509,8 +573,8 @@ export const ChatWindow: React.FC = () => {
     handleSendRef.current = handleSend;
   }, [handleSend]);
 
-  const triggerAutoSend = useCallback((overrideText?: string) => {
-    handleSendRef.current(overrideText);
+  const triggerAutoSend = useCallback((overrideText?: string, options?: { forceInterrupt?: boolean }) => {
+    handleSendRef.current(overrideText, options);
   }, []);
 
   const processFiles = useCallback(async (files: File[]) => {
@@ -850,6 +914,27 @@ export const ChatWindow: React.FC = () => {
             <Code2 size={13} className={cn(chatMode === 'agent' ? 'text-indigo-400' : 'text-zinc-500')} />
             <span>Agent Coder</span>
           </button>
+
+          {chatMode === 'agent' && (
+            <button
+              onClick={() => setAutoApprove(!autoApprove)}
+              className={cn(
+                'flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium transition-all duration-200 cursor-pointer border',
+                autoApprove
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/40 shadow-sm shadow-amber-500/10'
+                  : 'bg-zinc-800/80 text-zinc-400 hover:text-zinc-200 border-zinc-700/60'
+              )}
+              title={
+                autoApprove
+                  ? 'Auto-approve is ON: terminal and dev server commands execute automatically without asking. Click to turn off.'
+                  : 'Auto-approve is OFF: click to automatically approve commands for this session.'
+              }
+            >
+              <ShieldCheck size={13} className={autoApprove ? 'text-amber-400' : 'text-zinc-500'} />
+              <span>Auto-approve</span>
+              <span className={cn('w-1.5 h-1.5 rounded-full', autoApprove ? 'bg-amber-400 animate-pulse' : 'bg-zinc-600')} />
+            </button>
+          )}
         </div>
 
         <div className="flex items-center gap-1">
@@ -936,10 +1021,136 @@ export const ChatWindow: React.FC = () => {
             </div>
           )}
 
-          {/* Active speech readout banner with instant Interrupt button */}
+          {/* Hands-Free Full-Duplex Live Voice Bar OR Active Speech Readout Banner */}
           <AnimatePresence>
-            {isSpeaking && (
+            {settings.continuous_voice ? (
               <motion.div
+                key="handsfree-bar"
+                initial={{ opacity: 0, y: 4, scale: 0.98 }}
+                animate={{ opacity: 1, y: 0, scale: 1 }}
+                exit={{ opacity: 0, y: 4, scale: 0.98 }}
+                className={cn(
+                  'flex items-center justify-between gap-2 px-3 py-2 mb-1.5 rounded-xl border text-xs shadow-md backdrop-blur-md transition-colors',
+                  handsFreePhase === 'barge_in'
+                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+                    : handsFreePhase === 'user_speaking'
+                    ? 'bg-violet-500/15 border-violet-500/40 text-violet-200'
+                    : handsFreePhase === 'transcribing'
+                    ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-200'
+                    : isSpeaking || handsFreePhase === 'ai_speaking'
+                    ? 'bg-sky-500/15 border-sky-500/35 text-sky-200'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                )}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <AudioLines
+                    size={14}
+                    className={cn(
+                      'flex-shrink-0',
+                      handsFreePhase === 'barge_in'
+                        ? 'text-amber-400 animate-pulse'
+                        : handsFreePhase === 'user_speaking'
+                        ? 'text-violet-400 animate-pulse'
+                        : isSpeaking || handsFreePhase === 'ai_speaking'
+                        ? 'text-sky-400 animate-pulse'
+                        : 'text-emerald-400'
+                    )}
+                  />
+                  {/* Live hardware mic waveform */}
+                  <div className="flex items-center gap-0.5 h-4 flex-shrink-0">
+                    {waveformData.slice(-10).map((val, i) => (
+                      <div
+                        key={i}
+                        className={cn(
+                          'w-0.5 rounded-full transition-all duration-75',
+                          handsFreePhase === 'barge_in'
+                            ? 'bg-amber-400'
+                            : handsFreePhase === 'user_speaking'
+                            ? 'bg-violet-400'
+                            : isSpeaking || handsFreePhase === 'ai_speaking'
+                            ? 'bg-sky-400'
+                            : 'bg-emerald-400/80'
+                        )}
+                        style={{ height: `${Math.max(3, Math.round(val * 16))}px` }}
+                      />
+                    ))}
+                  </div>
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className="font-semibold truncate">
+                      {handsFreeNotice
+                        ? handsFreeNotice
+                        : handsFreePhase === 'barge_in'
+                        ? 'Interrupted — Listening to you…'
+                        : handsFreePhase === 'user_speaking'
+                        ? 'Hearing you…'
+                        : handsFreePhase === 'transcribing'
+                        ? 'Understanding…'
+                        : isSpeaking || handsFreePhase === 'ai_speaking'
+                        ? 'Morfeus speaking'
+                        : 'Hands-Free Listening'}
+                    </span>
+                    {!handsFreeNotice && (isSpeaking || handsFreePhase === 'ai_speaking') && (
+                      <span className="text-[10px] text-sky-300/75 hidden sm:inline truncate">
+                        Speak anytime to interrupt
+                      </span>
+                    )}
+                    {!handsFreeNotice && !isSpeaking && handsFreePhase === 'listening' && (
+                      <span className="text-[10px] text-emerald-300/70 hidden sm:inline truncate">
+                        Talk naturally — pause to send
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-shrink-0">
+                  {/* Barge-in Sensitivity Cycle Button (Headphones vs Speakers) */}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next: 'normal' | 'high' | 'low' =
+                        handsFreeSensitivity === 'normal'
+                          ? 'high'
+                          : handsFreeSensitivity === 'high'
+                          ? 'low'
+                          : 'normal';
+                      setHandsFreeSensitivity(next);
+                      tauriApi.setHandsfreeSensitivity(next).catch(() => {});
+                    }}
+                    className="px-2 py-0.5 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-[10px] text-zinc-200 font-medium transition-colors"
+                    title="Adjust voice & barge-in sensitivity (High = headphones/quiet voice, Normal = balanced, Low = noisy room/loud speakers)"
+                  >
+                    Mic: {handsFreeSensitivity === 'high' ? 'High' : handsFreeSensitivity === 'low' ? 'Low' : 'Normal'}
+                  </button>
+
+                  {isSpeaking && (
+                    <button
+                      type="button"
+                      onClick={() => interruptAiSpeech(true)}
+                      className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 text-[10px] font-semibold transition-all"
+                      title="Stop Morfeus speaking (or just talk over him)"
+                    >
+                      <Square size={9} className="fill-amber-200" />
+                      <span>Mute</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      interruptAiSpeech(true);
+                      updateSettings({ continuous_voice: false });
+                    }}
+                    className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-500/35 text-[10px] font-semibold transition-all"
+                    title="End Hands-Free Voice session"
+                  >
+                    <X size={10} />
+                    <span>End</span>
+                  </button>
+                </div>
+              </motion.div>
+            ) : isSpeaking ? (
+              <motion.div
+                key="speaking-banner"
                 initial={{ opacity: 0, y: 4, scale: 0.98 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 exit={{ opacity: 0, y: 4, scale: 0.98 }}
@@ -960,28 +1171,76 @@ export const ChatWindow: React.FC = () => {
                   <span>Interrupt</span>
                 </button>
               </motion.div>
-            )}
+            ) : null}
           </AnimatePresence>
 
           <div className="relative flex flex-col bg-zinc-900/90 border border-white/10 focus-within:border-violet-500/50 rounded-2xl p-2.5 shadow-lg shadow-black/20 backdrop-blur-sm transition-all duration-300 gap-2">
             
-            {/* Slash command suggestion chip */}
-            {input.startsWith('/') && '/compact'.startsWith(input.toLowerCase().trim()) && (
-              <motion.button
-                type="button"
-                initial={{ opacity: 0, y: 4 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: 4 }}
-                onClick={() => {
-                  setInput('');
-                  compactConversation();
-                }}
-                className="absolute bottom-full mb-2 left-2 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-zinc-900/95 border border-violet-500/30 text-xs text-zinc-200 shadow-xl backdrop-blur-md hover:border-violet-500/60 hover:bg-zinc-800 transition-all cursor-pointer group z-20"
-              >
-                <span className="font-mono font-semibold text-violet-400 group-hover:text-violet-300">/compact</span>
-                <span className="text-zinc-400 text-[11px]">— Condense history into memory ledger & free up tokens</span>
-                <span className="text-[10px] bg-white/10 px-1.5 py-0.5 rounded text-zinc-400 font-mono">↵ Enter</span>
-              </motion.button>
+            {/* Antigravity Slash Command Palette (/plan, /fix, /run, /review, /compact) */}
+            {input.startsWith('/') && !input.includes(' ') && (
+              <div className="absolute bottom-full mb-2 left-2 w-80 rounded-xl bg-zinc-950/95 border border-violet-500/30 p-1.5 shadow-2xl backdrop-blur-xl z-30 space-y-0.5">
+                {[
+                  { cmd: '/plan', desc: 'Design & execute a step-by-step implementation plan' },
+                  { cmd: '/fix', desc: 'Diagnose and fix bugs in the active file or workspace' },
+                  { cmd: '/run', desc: 'Launch the project dev server on localhost' },
+                  { cmd: '/review', desc: 'Audit workspace code for bugs & improvements' },
+                  { cmd: '/compact', desc: 'Condense chat history into memory ledger to free tokens' },
+                ]
+                  .filter((item) => item.cmd.startsWith(input.toLowerCase().trim()))
+                  .map((item) => (
+                    <button
+                      key={item.cmd}
+                      type="button"
+                      onClick={() => {
+                        if (item.cmd === '/compact') {
+                          setInput('');
+                          compactConversation();
+                        } else {
+                          setInput(`${item.cmd} `);
+                          textareaRef.current?.focus();
+                        }
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-violet-500/15 transition-colors text-left group"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono font-semibold text-violet-400 group-hover:text-violet-300">
+                          {item.cmd}
+                        </span>
+                        <span className="text-zinc-400 text-[11px] truncate">{item.desc}</span>
+                      </div>
+                    </button>
+                  ))}
+              </div>
+            )}
+
+            {/* Antigravity @file Workspace Context Mention Picker */}
+            {chatMode === 'agent' && /(?:^|\s)@([a-zA-Z0-9_./-]*)$/.test(input) && projectFiles.length > 0 && (
+              <div className="absolute bottom-full mb-2 left-2 w-72 max-h-48 overflow-y-auto rounded-xl bg-zinc-950/95 border border-indigo-500/30 p-1.5 shadow-2xl backdrop-blur-xl z-30 space-y-0.5">
+                <div className="px-2 py-0.5 text-[10px] font-mono text-zinc-500 uppercase">
+                  Workspace Files (@mention)
+                </div>
+                {projectFiles
+                  .filter((f) => {
+                    const m = input.match(/(?:^|\s)@([a-zA-Z0-9_./-]*)$/);
+                    const q = (m?.[1] || '').toLowerCase();
+                    return !q || f.toLowerCase().includes(q);
+                  })
+                  .slice(0, 8)
+                  .map((file) => (
+                    <button
+                      key={file}
+                      type="button"
+                      onClick={() => {
+                        setInput((prev) => prev.replace(/(?:^|\s)@[a-zA-Z0-9_./-]*$/, (match) => `${match.startsWith(' ') ? ' ' : ''}@${file} `));
+                        textareaRef.current?.focus();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-xs text-zinc-200 hover:bg-indigo-500/20 transition-colors text-left font-mono"
+                    >
+                      <FileText size={12} className="text-indigo-400 flex-shrink-0" />
+                      <span className="truncate">{file}</span>
+                    </button>
+                  ))}
+              </div>
             )}
 
             {/* Textarea */}
@@ -1520,20 +1779,33 @@ export const ChatWindow: React.FC = () => {
                 <pre>{JSON.stringify(pendingApproval.args, null, 2)}</pre>
               </div>
 
-              <div className="flex items-center justify-end gap-3 mt-2">
+              <div className="flex items-center justify-between gap-2 mt-2">
                 <button
                   onClick={() => pendingApproval.resolve(false)}
-                  className="px-4 py-2 rounded-lg text-sm font-medium text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+                  className="px-3.5 py-2 rounded-lg text-xs font-medium text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
                 >
                   Deny
                 </button>
-                <button
-                  onClick={() => pendingApproval.resolve(true)}
-                  className="px-4 py-2 rounded-lg text-sm font-medium bg-amber-500/20 text-amber-400 border border-amber-500/30 hover:bg-amber-500/30 transition-colors flex items-center gap-2"
-                >
-                  <Check size={16} />
-                  Approve Execution
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => {
+                      setAutoApprove(true);
+                      pendingApproval.resolve(true);
+                    }}
+                    className="px-3 py-2 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/40 hover:bg-amber-500/25 transition-colors flex items-center gap-1.5 shadow-sm shadow-amber-500/10"
+                    title="Approve this command and automatically approve subsequent commands for this session"
+                  >
+                    <ShieldCheck size={14} className="text-amber-400" />
+                    Always Approve (Session)
+                  </button>
+                  <button
+                    onClick={() => pendingApproval.resolve(true)}
+                    className="px-3.5 py-2 rounded-lg text-xs font-medium bg-zinc-800 text-zinc-200 border border-zinc-700 hover:bg-zinc-700 transition-colors flex items-center gap-1.5"
+                  >
+                    <Check size={14} />
+                    Approve Once
+                  </button>
+                </div>
               </div>
             </motion.div>
           </motion.div>

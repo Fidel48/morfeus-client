@@ -52,7 +52,7 @@ export const ProjectExplorer: React.FC = () => {
     autoApprove,
     setAutoApprove,
   } = useChatStore();
-  const { activeProjectPath, closeProject } = useProjectStore();
+  const { activeProjectPath, closeProject, refreshTrigger } = useProjectStore();
   const { openSettings } = useSettingsStore();
   const currentFilePath = useCanvasStore((s) => s.filePath);
   const openFileFromDisk = useCanvasStore((s) => s.openFileFromDisk);
@@ -105,7 +105,7 @@ export const ProjectExplorer: React.FC = () => {
     } finally {
       setIsLoading(false);
     }
-  }, [activeProjectPath]);
+  }, [activeProjectPath, refreshTrigger]);
 
   useEffect(() => {
     loadRootDirectory();

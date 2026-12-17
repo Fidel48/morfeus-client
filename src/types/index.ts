@@ -93,6 +93,7 @@ export interface AppSettings {
   continuous_voice?: boolean;
   think_enabled?: boolean;
   debug_mode?: boolean;
+  auto_approve_coder_tools?: boolean;
 }
 
 // ── MCP Server Management ─────────────────────────────────────────────────────

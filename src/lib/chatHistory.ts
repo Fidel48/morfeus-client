@@ -143,7 +143,8 @@ export function trimHistoryToContext<T extends Msg>(
   for (let i = allMsgs.length - 1; i >= 0; i--) {
     const msg = allMsgs[i];
     const isCurrentTurn = activeTurnUserIdx >= 0 ? i >= activeTurnUserIdx : i === allMsgs.length - 1;
-    const tokCost = 20 + estimateTokenCount(msg.api_content || msg.content) + (msg.tool_calls ? 50 : 0);
+    const toolCallsCost = msg.tool_calls ? estimateTokenCount(msg.tool_calls) : 0;
+    const tokCost = 20 + estimateTokenCount(msg.api_content || msg.content) + toolCallsCost;
 
     if (!isCurrentTurn && budget + tokCost > safePromptCeiling) {
       oldestFitIdx = i + 1;
@@ -178,7 +179,8 @@ export function trimHistoryToContext<T extends Msg>(
       for (let i = allMsgs.length - 1; i > pinnedIdx; i--) {
         const msg = allMsgs[i];
         const isCurrentTurn = activeTurnUserIdx >= 0 ? i >= activeTurnUserIdx : i === allMsgs.length - 1;
-        const tokCost = 20 + estimateTokenCount(msg.api_content || msg.content) + (msg.tool_calls ? 50 : 0);
+        const toolCallsCost = msg.tool_calls ? estimateTokenCount(msg.tool_calls) : 0;
+        const tokCost = 20 + estimateTokenCount(msg.api_content || msg.content) + toolCallsCost;
         if (!isCurrentTurn && pinBudget + tokCost > safePromptCeiling) {
           recentStartIdx = i + 1;
           break;

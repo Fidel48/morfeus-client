@@ -7,6 +7,7 @@ import {
   extractCleanSearchQuery,
   buildContextualSearchQuery,
   isEndCallQuery,
+  isSafeProjectCommand,
 } from './useChat';
 
 describe('useChat tool gating heuristics', () => {
@@ -141,5 +142,20 @@ No connection adapters were found for 'rgsx+torrent://download?source=https%3A%2
     expect(isEndCallQuery('can you tell me what is happening in Haiti now?')).toBe(false);
     expect(isMandatoryWebSearchQuery('end the call', true)).toBe(false);
     expect(isMandatoryWebSearchQuery('goodbye', true)).toBe(false);
+  });
+
+  it('distinguishes safe project dev commands from destructive commands (Antigravity Safe Command Policy)', () => {
+    expect(isSafeProjectCommand('npm install\n')).toBe(true);
+    expect(isSafeProjectCommand('npm run dev')).toBe(true);
+    expect(isSafeProjectCommand('python3 -m http.server 3000')).toBe(true);
+    expect(isSafeProjectCommand('git status')).toBe(true);
+    expect(isSafeProjectCommand('node --check app.js')).toBe(true);
+    expect(isSafeProjectCommand('cargo test')).toBe(true);
+
+    expect(isSafeProjectCommand('rm -rf /tmp/foo')).toBe(false);
+    expect(isSafeProjectCommand('sudo npm install -g foo')).toBe(false);
+    expect(isSafeProjectCommand('git push origin main')).toBe(false);
+    expect(isSafeProjectCommand('git reset --hard HEAD~1')).toBe(false);
+    expect(isSafeProjectCommand('npm install && rm -rf node_modules')).toBe(false);
   });
 });

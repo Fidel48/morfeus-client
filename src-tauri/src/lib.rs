@@ -38,9 +38,11 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            // Kokoro Neural TTS
+            // Kokoro + Phonon Neural TTS
             commands::voice::is_kokoro_running,
             commands::voice::start_kokoro_server,
+            commands::voice::get_tts_engines_status,
+            commands::voice::install_phonon_voices,
             commands::voice::kokoro_speak_native,
             commands::voice::kokoro_preview_native,
             // MCP
@@ -75,6 +77,12 @@ pub fn run() {
             commands::voice::set_continuous_mode,
             commands::voice::set_ai_speaking,
             commands::voice::clear_recording_buffer,
+            // Full-Duplex Hands-Free Voice
+            commands::handsfree::start_handsfree_session,
+            commands::handsfree::stop_handsfree_session,
+            commands::handsfree::set_handsfree_tts_hold,
+            commands::handsfree::set_handsfree_sensitivity,
+            commands::handsfree::is_handsfree_active,
             // Web Tools
             commands::web::search_duckduckgo,
             commands::web::fetch_webpage,

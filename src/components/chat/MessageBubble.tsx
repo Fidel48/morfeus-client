@@ -3,9 +3,11 @@ import { motion } from 'framer-motion';
 import { Message } from '@/types';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { cn } from '@/lib/utils';
-import { Bot, User, Wrench, Globe, FileText, Search, Folder, Video, Terminal, Copy, Volume2, VolumeX, Sparkles, ChevronDown, X, ZoomIn, PhoneOff } from 'lucide-react';
+import { Bot, User, Wrench, Globe, FileText, Search, Folder, Video, Terminal, Copy, Volume2, VolumeX, Sparkles, ChevronDown, X, ZoomIn, PhoneOff, FileCode } from 'lucide-react';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useVoiceStore } from '@/stores/voiceStore';
+import { useCanvasStore } from '@/stores/canvasStore';
+import { useProjectStore } from '@/stores/projectStore';
 import { tauriApi } from '@/lib/tauri';
 import { interruptAiSpeech, speechQueue } from '@/lib/kokoroTts';
 
@@ -139,13 +141,17 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({ message, index }) 
     return null;
   }
 
-  // Always display user-facing tool calls (like web_search) so clients see when AI searches the web
+  // Always display user-facing tool calls (like web_search or file edits) so clients see live IDE progress
   const hasAlwaysVisibleTool = message.tool_calls?.some(tc => 
     tc.function?.name === 'web_search' || 
     tc.function?.name === 'read_webpage' || 
     tc.function?.name === 'read_youtube_video' ||
     tc.function?.name === 'read_local_file' ||
     tc.function?.name === 'read_file' ||
+    tc.function?.name === 'write_to_file' ||
+    tc.function?.name === 'replace_in_file' ||
+    tc.function?.name === 'run_terminal_command' ||
+    tc.function?.name === 'spawn_background_process' ||
     tc.function?.name === 'end_call'
   );
 
@@ -275,6 +281,75 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({ message, index }) 
                         <div key={idx} className="flex items-center gap-2 text-xs text-rose-300 bg-rose-950/40 border border-rose-500/30 px-3.5 py-1.5 rounded-full w-fit shadow-sm">
                           <PhoneOff size={12} className="text-rose-400" />
                           <span className="font-mono text-[11px] font-semibold text-rose-200">Session Ended</span>
+                        </div>
+                      );
+                    }
+
+                    // Antigravity-style Interactive File Action Pill for write_to_file / replace_in_file
+                    if (toolName === 'write_to_file' || toolName === 'replace_in_file') {
+                      let rawPath = '';
+                      try {
+                        const parsed = JSON.parse(argsText || '{}');
+                        rawPath = parsed?.path || parsed?.file_path || '';
+                      } catch {}
+                      const fileName = rawPath ? rawPath.split(/[/\\]/).pop() || rawPath : 'file';
+                      const isEdit = toolName === 'replace_in_file';
+                      const handleOpenInEditor = () => {
+                        if (!rawPath) return;
+                        const proj = useProjectStore.getState().activeProjectPath;
+                        const fullPath =
+                          proj && !/^([a-zA-Z]:[\\/]|[\\/]|~)/.test(rawPath)
+                            ? `${proj.replace(/[\\/]+$/, '')}/${rawPath.replace(/^\.[\\/]/, '')}`
+                            : rawPath;
+                        useCanvasStore.getState().openFileFromDisk(fullPath);
+                      };
+                      return (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={handleOpenInEditor}
+                          className="flex items-center gap-2 text-xs text-emerald-300 bg-emerald-950/40 hover:bg-emerald-900/50 border border-emerald-500/30 px-3 py-1.5 rounded-xl w-fit shadow-sm transition-colors cursor-pointer group/file"
+                          title={`Click to open ${rawPath || fileName} in Center Editor`}
+                        >
+                          <FileCode size={13} className="text-emerald-400 flex-shrink-0" />
+                          <span className="font-mono text-[11px] font-semibold text-emerald-200">
+                            {isEdit ? 'Edited' : 'Wrote'} {fileName}
+                          </span>
+                          <span className="text-[10px] text-emerald-400/80 group-hover/file:text-emerald-200 border-l border-emerald-500/30 pl-2 font-sans">
+                            Open in Editor →
+                          </span>
+                        </button>
+                      );
+                    }
+
+                    // Antigravity-style Clean Terminal Action Pill
+                    if (toolName === 'run_terminal_command' || toolName === 'spawn_background_process') {
+                      let cmdText = '';
+                      try {
+                        const parsed = JSON.parse(argsText || '{}');
+                        cmdText = String(parsed?.command || '').trim();
+                      } catch {
+                        cmdText = argsText;
+                      }
+                      const portMatch = cmdText.match(/\b(\d{4})\b/);
+                      return (
+                        <div key={idx} className="flex items-center gap-2 text-xs text-amber-200 bg-zinc-900/90 border border-white/10 px-3 py-1.5 rounded-xl w-fit shadow-sm">
+                          <Terminal size={12} className="text-amber-400 flex-shrink-0" />
+                          <span className="font-mono text-[11px] text-zinc-200 max-w-xs truncate" title={cmdText}>
+                            $ {cmdText || toolName}
+                          </span>
+                          {portMatch && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                useCanvasStore.getState().setShowPreview(true, `http://localhost:${portMatch[1]}`)
+                              }
+                              className="text-[10px] text-sky-300 hover:text-sky-200 border-l border-white/10 pl-2 font-sans flex items-center gap-1"
+                            >
+                              <Globe size={10} />
+                              <span>Preview :{portMatch[1]}</span>
+                            </button>
+                          )}
                         </div>
                       );
                     }

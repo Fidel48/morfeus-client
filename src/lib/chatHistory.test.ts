@@ -210,6 +210,39 @@ describe('trimHistoryToContext', () => {
     expect(totalMsgTokens).toBeLessThanOrEqual(safePromptCeiling);
     expect(trimmed[trimmed.length - 1].content).toBe('Answer 55');
   });
+
+  it('accurately counts large tool_calls arguments (e.g. write_to_file) so older turns are trimmed before exhausting context', () => {
+    const msgs: Array<{ role: string; content: string; tool_calls?: any[] }> = [];
+    for (let i = 1; i <= 10; i++) {
+      msgs.push({ role: 'user', content: `Prior turn ${i}: ${'x'.repeat(1200)}` });
+      msgs.push({
+        role: 'assistant',
+        content: '',
+        tool_calls: [
+          {
+            id: `call_${i}`,
+            type: 'function',
+            function: {
+              name: 'write_to_file',
+              arguments: JSON.stringify({ path: `file_${i}.js`, content: 'A'.repeat(4000) }),
+            },
+          },
+        ],
+      });
+      msgs.push({ role: 'tool', content: `Wrote file_${i}.js` });
+    }
+    msgs.push({ role: 'user', content: 'Now start the server on localhost:3000' });
+
+    const trimmed = trimHistoryToContext(msgs, {
+      systemPrompt: 'Agent Coder system prompt',
+      contextLength: 8192,
+      maxTokens: 2048,
+    });
+
+    // Older write_to_file turns must be dropped so the total fits in budget
+    expect(trimmed.length).toBeLessThan(msgs.length);
+    expect(trimmed[trimmed.length - 1].content).toBe('Now start the server on localhost:3000');
+  });
 });
 
 describe('formatCompactTokens', () => {

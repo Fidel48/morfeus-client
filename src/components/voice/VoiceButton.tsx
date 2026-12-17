@@ -1,18 +1,18 @@
 import React, { useCallback, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Mic, MicOff, Square, Infinity as InfinityIcon } from 'lucide-react';
+import { Mic, MicOff, Square, AudioLines } from 'lucide-react';
 import { listen } from '@tauri-apps/api/event';
 import { cn } from '@/lib/utils';
-import { useVoiceStore } from '@/stores/voiceStore';
+import { useVoiceStore, HandsFreePhase } from '@/stores/voiceStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useChatStore } from '@/stores/chatStore';
 import { tauriApi } from '@/lib/tauri';
-import { interruptAiSpeech } from '@/lib/kokoroTts';
+import { interruptAiSpeech, speechQueue, isConversationalStopPhrase, isLikelySelfEcho } from '@/lib/kokoroTts';
 
 interface VoiceButtonProps {
   currentInput?: string;
   onTranscript: (text: string) => void;
-  onAutoSend?: (text?: string) => void;
+  onAutoSend?: (text?: string, options?: { forceInterrupt?: boolean }) => void;
   className?: string;
 }
 
@@ -43,11 +43,23 @@ const getSpeechRecognition = () => {
 };
 
 export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onTranscript, onAutoSend, className }) => {
-  const { status, setStatus, micAvailable, setMicAvailable, waveformData, updateWaveform, isSpeaking } = useVoiceStore();
+  const {
+    status,
+    setStatus,
+    micAvailable,
+    setMicAvailable,
+    waveformData,
+    updateWaveform,
+    isSpeaking,
+    handsFreePhase,
+    setHandsFreePhase,
+    setMicLevel,
+    setHandsFreeNotice,
+  } = useVoiceStore();
   const { settings, updateSettings } = useSettingsStore();
 
-  const isContinuousActive = Boolean(settings.continuous_voice);
-  const isPttMode = settings.ptt_mode && !isContinuousActive;
+  const isHandsFreeActive = Boolean(settings.continuous_voice);
+  const isPttMode = settings.ptt_mode && !isHandsFreeActive;
 
   const isRecording = status === 'recording';
   const isTranscribing = status === 'transcribing';
@@ -59,26 +71,39 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
   const audioChunksRef = useRef<Blob[]>([]);
   const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const waveformIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const usingNativeRef = useRef(false);
   const currentInputRef = useRef(currentInput);
   // Guards against stopMacRecording running twice for one utterance (duplicate silence events,
   // leaked listeners, or manual stop racing the silence detector) which sends the text twice.
   const isStoppingRef = useRef(false);
   const lastTranscriptRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
+  const liveWaveformRef = useRef<number[]>(new Array(20).fill(0));
+
+  const showTransientNotice = useCallback(
+    (msg: string, ms = 2500) => {
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+      setHandsFreeNotice(msg);
+      noticeTimerRef.current = setTimeout(() => {
+        setHandsFreeNotice(null);
+      }, ms);
+    },
+    [setHandsFreeNotice]
+  );
 
   // Dispatch a finished transcript to chat exactly once (drops identical repeats within 1s).
-  const dispatchTranscript = (text: string) => {
+  const dispatchTranscript = useCallback((text: string, forceInterrupt = false) => {
     const now = Date.now();
     const last = lastTranscriptRef.current;
-    if (text === last.text && now - last.at < 1000) {
+    if (!forceInterrupt && text === last.text && now - last.at < 1000) {
       console.warn('[VoiceButton] Dropped duplicate transcript within 1s window.');
       return false;
     }
     lastTranscriptRef.current = { text, at: now };
-    onAutoSendRef.current?.(text);
+    onAutoSendRef.current?.(text, forceInterrupt ? { forceInterrupt: true } : undefined);
     onTranscriptRef.current('');
     return true;
-  };
+  }, []);
 
   const onTranscriptRef = useRef(onTranscript);
   const onAutoSendRef = useRef(onAutoSend);
@@ -95,14 +120,18 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     return () => {
       if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
       if (waveformIntervalRef.current) clearInterval(waveformIntervalRef.current);
+      if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
       if (recognitionRef.current) {
         try { recognitionRef.current.abort(); } catch {}
         recognitionRef.current = null;
       }
+      if (isMacOS) {
+        tauriApi.stopHandsfreeSession().catch(() => {});
+      }
     };
   }, []);
 
-  // ─── Waveform helpers ─────────────────────────────────────────────────────
+  // ─── Waveform helpers (fallback synthetic waveform for one-shot/Windows) ──
   const startWaveform = useCallback(() => {
     if (waveformIntervalRef.current) clearInterval(waveformIntervalRef.current);
     waveformIntervalRef.current = setInterval(() => {
@@ -113,10 +142,12 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
   const stopWaveform = useCallback(() => {
     if (waveformIntervalRef.current) clearInterval(waveformIntervalRef.current);
     waveformIntervalRef.current = null;
+    liveWaveformRef.current = new Array(20).fill(0);
     updateWaveform(new Array(20).fill(0));
-  }, [updateWaveform]);
+    setMicLevel(0);
+  }, [updateWaveform, setMicLevel]);
 
-  // ─── macOS Path: Native Rust CoreAudio + Apple SFSpeechRecognizer ────────
+  // ─── macOS Path (One-Shot / PTT): Native Rust CoreAudio + SFSpeechRecognizer ──
   const startMacRecording = useCallback(async () => {
     const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
     const currentStatus = useVoiceStore.getState().status;
@@ -125,9 +156,6 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
 
     try {
       usingNativeRef.current = true;
-      if (isContinuousActiveRef.current) {
-        tauriApi.setContinuousMode(true).catch(() => {});
-      }
       await tauriApi.startRecording();
       statusRef.current = 'recording';
       setStatus('recording');
@@ -160,18 +188,7 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
       ]);
       const trimmed = text ? text.trim() : '';
       if (trimmed) {
-        // Send prompt to chat and clear input immediately
-        dispatchTranscript(trimmed);
-        // Note: Mic stays idle while AI generates tokens & speaks response.
-        // handlePlaybackComplete will cleanly auto-arm the mic once AI finishes speaking.
-      } else if (isContinuousActiveRef.current) {
-        // Empty capture (silence/ambient timeout) - seamlessly keep listening if AI is not busy
-        setTimeout(() => {
-          const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
-          if (isContinuousActiveRef.current && useVoiceStore.getState().status === 'idle' && !isBusy) {
-            startRecordingRef.current();
-          }
-        }, 250);
+        dispatchTranscript(trimmed, false);
       }
     } catch (err: any) {
       const errMsg = String(err?.message || err || '');
@@ -180,27 +197,19 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
         console.error('[VoiceButton/Mac] Native STT error:', err);
         tauriApi.appendSystemLog('error', `Mac STT error: ${errMsg}`);
       }
-      if (isContinuousActiveRef.current) {
-        setTimeout(() => {
-          const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
-          if (isContinuousActiveRef.current && useVoiceStore.getState().status === 'idle' && !isBusy) {
-            startRecordingRef.current();
-          }
-        }, 400);
-      }
     } finally {
       statusRef.current = 'idle';
       setStatus('idle');
       usingNativeRef.current = false;
       isStoppingRef.current = false;
     }
-  }, [setStatus, stopWaveform]);
+  }, [dispatchTranscript, setStatus, stopWaveform]);
 
-  // ─── Windows Path: Browser SpeechRecognition (Chromium / Edge) ───────────
+  // ─── Windows Path: Browser SpeechRecognition (Chromium / Edge) — PRESERVED ──
   const startBrowserRecording = useCallback(() => {
     const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
     const SR = getSpeechRecognition();
-    if (!SR || status !== 'idle' || isBusy) return;
+    if (!SR || status !== 'idle' || (isBusy && !isHandsFreeActiveRef.current)) return;
 
     try {
       const rec = new SR();
@@ -210,17 +219,21 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
 
       let latestText = '';
       let initialInput = '';
+      let bargedIn = false;
 
       const resetSilenceTimer = () => {
         if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = setTimeout(() => {
           if (recognitionRef.current) recognitionRef.current.stop();
-        }, 1800);
+        }, 1600);
       };
 
       rec.onstart = () => {
         initialInput = currentInputRef.current.trim();
         setStatus('recording');
+        if (isHandsFreeActiveRef.current) {
+          setHandsFreePhase('listening');
+        }
         resetSilenceTimer();
         startWaveform();
       };
@@ -228,10 +241,16 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
       rec.onresult = (event: any) => {
         resetSilenceTimer();
 
-        // Full-Duplex VAD Barge-in in Continuous Mode (Windows 11)
-        if (isContinuousActiveRef.current && useVoiceStore.getState().isSpeaking) {
-          console.log('[VoiceButton/Browser] ⚡ Full-Duplex Barge-in triggered!');
-          interruptAiSpeech(true);
+        // Full-Duplex VAD Barge-in in Hands-Free Mode (Windows 11)
+        if (isHandsFreeActiveRef.current && (useVoiceStore.getState().isSpeaking || useChatStore.getState().isStreaming)) {
+          if (!bargedIn) {
+            console.log('[VoiceButton/Browser] ⚡ Full-Duplex Hands-Free Barge-in triggered!');
+            bargedIn = true;
+            speechQueue.pause();
+            setHandsFreePhase('barge_in');
+          }
+        } else if (isHandsFreeActiveRef.current) {
+          setHandsFreePhase('user_speaking');
         }
 
         let finalTranscript = '';
@@ -269,12 +288,25 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
 
         const textToSend = latestText.trim();
         if (textToSend) {
-          dispatchTranscript(textToSend);
-          // Note: Mic stays idle while AI responds. handlePlaybackComplete will cleanly re-arm once speech finishes.
-        } else if (isContinuousActiveRef.current) {
+          if (bargedIn && isConversationalStopPhrase(textToSend)) {
+            interruptAiSpeech(true);
+            onTranscriptRef.current('');
+            showTransientNotice("Stopped — I'm listening");
+            setHandsFreePhase('listening');
+          } else {
+            if (bargedIn) {
+              interruptAiSpeech(true);
+            }
+            dispatchTranscript(textToSend, bargedIn);
+          }
+        } else if (bargedIn) {
+          speechQueue.resume();
+        }
+
+        if (isHandsFreeActiveRef.current) {
           setTimeout(() => {
-            const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
-            if (isContinuousActiveRef.current && statusRef.current === 'idle' && !isBusy) {
+            const isBusyNow = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
+            if (isHandsFreeActiveRef.current && statusRef.current === 'idle' && !isBusyNow) {
               startRecordingRef.current();
             }
           }, 300);
@@ -290,7 +322,7 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
       stopWaveform();
       setStatus('idle');
     }
-  }, [status, setStatus, startWaveform, stopWaveform]);
+  }, [dispatchTranscript, setHandsFreePhase, setStatus, showTransientNotice, startWaveform, status, stopWaveform]);
 
   const stopBrowserRecording = useCallback(() => {
     if (status !== 'recording' || !recognitionRef.current) return;
@@ -353,7 +385,7 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     usingNativeRef.current = false;
   }, [setStatus, stopWaveform]);
 
-  // ─── Unified start/stop dispatch ─────────────────────────────────────────
+  // ─── Unified start/stop dispatch (manual / Windows) ───────────────────────
   const startRecording = useCallback(() => {
     if (isMacOS) {
       startMacRecording();
@@ -380,23 +412,181 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
   const startRecordingRef = useRef(startRecording);
   const stopRecordingRef = useRef(stopRecording);
   const statusRef = useRef(status);
-  const isContinuousActiveRef = useRef(isContinuousActive);
+  const isHandsFreeActiveRef = useRef(isHandsFreeActive);
 
   useEffect(() => { startRecordingRef.current = startRecording; }, [startRecording]);
   useEffect(() => { stopRecordingRef.current = stopRecording; }, [stopRecording]);
   useEffect(() => { statusRef.current = status; }, [status]);
-  useEffect(() => { isContinuousActiveRef.current = isContinuousActive; }, [isContinuousActive]);
+  useEffect(() => { isHandsFreeActiveRef.current = isHandsFreeActive; }, [isHandsFreeActive]);
 
-  // ─── Listen for hardware silence detection from Rust CPAL (macOS) ─────────
+  // ─── macOS Full-Duplex Hands-Free Native Session Lifecycle ────────────────
+  useEffect(() => {
+    if (!isMacOS) return;
+
+    if (!isHandsFreeActive) {
+      tauriApi.stopHandsfreeSession().catch(() => {});
+      setHandsFreePhase('stopped');
+      setHandsFreeNotice(null);
+      if (statusRef.current === 'recording' && !usingNativeRef.current) {
+        statusRef.current = 'idle';
+        setStatus('idle');
+      }
+      stopWaveform();
+      return;
+    }
+
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+
+    const setup = async () => {
+      // If a legacy one-shot recording was open, stop it cleanly first
+      if (usingNativeRef.current && statusRef.current === 'recording') {
+        await tauriApi.stopRecording().catch(() => {});
+        usingNativeRef.current = false;
+      }
+
+      const u1 = await listen<{ phase: HandsFreePhase }>('handsfree-state', (ev) => {
+        if (cancelled || !isHandsFreeActiveRef.current) return;
+        const phase = ev.payload?.phase || 'listening';
+        setHandsFreePhase(phase);
+        if (phase === 'transcribing') {
+          statusRef.current = 'transcribing';
+          setStatus('transcribing');
+        } else if (phase === 'stopped') {
+          statusRef.current = 'idle';
+          setStatus('idle');
+        } else {
+          statusRef.current = 'recording';
+          setStatus('recording');
+        }
+      });
+      if (cancelled) { u1(); return; }
+      unlisteners.push(u1);
+
+      const u2 = await listen<{ level: number; phase: HandsFreePhase }>('handsfree-level', (ev) => {
+        if (cancelled || !isHandsFreeActiveRef.current) return;
+        const level = Math.max(0, Math.min(1, ev.payload?.level ?? 0));
+        setMicLevel(level);
+        const next = [...liveWaveformRef.current.slice(1), Math.max(0.08, level)];
+        liveWaveformRef.current = next;
+        updateWaveform(next);
+      });
+      if (cancelled) { u2(); return; }
+      unlisteners.push(u2);
+
+      const u3 = await listen<{ rms: number; peak: number }>('handsfree-barge-in', () => {
+        if (cancelled || !isHandsFreeActiveRef.current) return;
+        console.log('[HandsFree] ⚡ Human spoke over AI — pausing AI speech & listening!');
+        // Pause speech queue immediately (Rust has already killed afplay/say in <20ms).
+        // If transcription returns empty (cough/noise), handsfree-barge-in-cancelled will resume!
+        speechQueue.pause();
+        setHandsFreePhase('barge_in');
+        showTransientNotice('Listening to you…', 4000);
+      });
+      if (cancelled) { u3(); return; }
+      unlisteners.push(u3);
+
+      const u4 = await listen('handsfree-barge-in-cancelled', () => {
+        if (cancelled || !isHandsFreeActiveRef.current) return;
+        console.log('[HandsFree] ↩️ False-alarm barge-in — resuming AI playback.');
+        setHandsFreeNotice(null);
+        speechQueue.resume();
+      });
+      if (cancelled) { u4(); return; }
+      unlisteners.push(u4);
+
+      const u5 = await listen<{ text: string; was_barge_in: boolean }>('handsfree-transcript', (ev) => {
+        if (cancelled || !isHandsFreeActiveRef.current) return;
+        const text = (ev.payload?.text || '').trim();
+        const wasBargeIn = Boolean(ev.payload?.was_barge_in);
+        if (!text) return;
+
+        // 1. Conversational stop phrase while speaking over AI -> stop & keep listening!
+        if (wasBargeIn && isConversationalStopPhrase(text)) {
+          console.log('[HandsFree] 🛑 Conversational stop phrase:', text);
+          interruptAiSpeech(true);
+          tauriApi.setHandsfreeTtsHold(false).catch(() => {});
+          showTransientNotice("Stopped — I'm listening", 2500);
+          setHandsFreePhase('listening');
+          return;
+        }
+
+        // 1b. Secondary echo guard: ignore short barge-in phrases that verbatim match AI's just-spoken words
+        if (wasBargeIn && isLikelySelfEcho(text, speechQueue.getRecentlySpoken())) {
+          console.log('[HandsFree] ↩️ Dropped residual self-echo barge-in:', text);
+          tauriApi.setHandsfreeTtsHold(false).catch(() => {});
+          setHandsFreeNotice(null);
+          speechQueue.resume();
+          return;
+        }
+
+        // 2. Real human speech (either fresh turn or substantive barge-in)
+        const needsPreempt =
+          wasBargeIn ||
+          useVoiceStore.getState().isSpeaking ||
+          useChatStore.getState().isStreaming ||
+          speechQueue.isPaused();
+
+        if (needsPreempt) {
+          interruptAiSpeech(true);
+        }
+        tauriApi.setHandsfreeTtsHold(false).catch(() => {});
+        setHandsFreeNotice(null);
+        dispatchTranscript(text, needsPreempt);
+      });
+      if (cancelled) { u5(); return; }
+      unlisteners.push(u5);
+
+      try {
+        await tauriApi.startHandsfreeSession('normal');
+        if (!cancelled) {
+          statusRef.current = 'recording';
+          setStatus('recording');
+          setHandsFreePhase('listening');
+        }
+      } catch (err: any) {
+        console.error('[HandsFree] Failed to start session:', err);
+        tauriApi.appendSystemLog('error', `Hands-Free start failed: ${err?.message || err}`);
+        updateSettings({ continuous_voice: false });
+        setHandsFreePhase('stopped');
+        statusRef.current = 'idle';
+        setStatus('idle');
+        onTranscriptRef.current(`⚠️ ${err?.message || 'Could not start Hands-Free microphone.'}`);
+      }
+    };
+
+    setup();
+
+    return () => {
+      cancelled = true;
+      for (const u of unlisteners) {
+        try { u(); } catch {}
+      }
+    };
+  }, [
+    isHandsFreeActive,
+    dispatchTranscript,
+    setHandsFreeNotice,
+    setHandsFreePhase,
+    setMicLevel,
+    setStatus,
+    showTransientNotice,
+    stopWaveform,
+    updateSettings,
+    updateWaveform,
+  ]);
+
+  // ─── Listen for hardware silence detection (manual one-shot mode on macOS) ─
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
     listen('voice-silence-detected', () => {
+      // Only handle one-shot silence events when Hands-Free native loop is NOT active
+      if (isMacOS && isHandsFreeActiveRef.current) return;
       if (statusRef.current === 'recording' && !isStoppingRef.current) {
         stopRecordingRef.current();
       }
     }).then((fn) => {
-      // If cleanup already ran (HMR / StrictMode), unlisten immediately instead of leaking.
       if (cancelled) fn(); else unlisten = fn;
     }).catch(() => {});
 
@@ -406,44 +596,25 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     };
   }, []);
 
-  // ─── Listen for Full-Duplex VAD Barge-in from Rust CPAL (Continuous Mode only) ─
+  // ─── Keep Rust aware of Continuous / Hands-Free flag (non-macOS) ──────────
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    let cancelled = false;
-    listen('voice-barge-in-detected', () => {
-      // Full-Duplex VAD Barge-in applies strictly in Continuous Mode
-      if (!isContinuousActiveRef.current) return;
-      console.log('[VoiceButton] ⚡ Full-Duplex VAD Barge-in triggered!');
-      // 1. Immediately abort AI speech playback & chat stream
-      interruptAiSpeech(true);
-      // 2. Ensure recording state & visual waveform stay active
-      setStatus('recording');
-      startWaveform();
-    }).then((fn) => {
-      if (cancelled) fn(); else unlisten = fn;
-    }).catch(() => {});
+    if (!isMacOS) {
+      tauriApi.setContinuousMode(isHandsFreeActive).catch(() => {});
+    }
+  }, [isHandsFreeActive]);
 
-    return () => {
-      cancelled = true;
-      if (unlisten) unlisten();
-    };
-  }, [setStatus, startWaveform]);
-
-  // ─── Keep Rust aware of Continuous Mode state ─────────────────────────────
+  // ─── Windows / Non-macOS Auto-Arm after AI finishes speaking ──────────────
   useEffect(() => {
-    tauriApi.setContinuousMode(isContinuousActive).catch(() => {});
-  }, [isContinuousActive]);
+    if (isMacOS) return;
 
-  // ─── Listen for AI speech playback complete for Continuous Hands-Free ──────
-  useEffect(() => {
     const handlePlaybackComplete = () => {
-      if (isContinuousActiveRef.current) {
+      if (isHandsFreeActiveRef.current) {
         tauriApi.setAiSpeaking(false).catch(() => {});
         useVoiceStore.getState().setIsSpeaking(false);
-        // Natural conversational pause: wait 300ms after AI finishes speaking, then re-open mic!
+        setHandsFreePhase('listening');
         setTimeout(() => {
           const isBusy = useChatStore.getState().isStreaming || useVoiceStore.getState().isSpeaking;
-          if (isContinuousActiveRef.current && statusRef.current === 'idle' && !isBusy) {
+          if (isHandsFreeActiveRef.current && statusRef.current === 'idle' && !isBusy) {
             startRecordingRef.current();
           }
         }, 300);
@@ -454,14 +625,19 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     return () => {
       window.removeEventListener('speech-playback-complete', handlePlaybackComplete);
     };
-  }, []);
+  }, [setHandsFreePhase]);
 
-  // ─── Listen for `morfeus-end-call` tool event to cleanly terminate voice/call session ───
+  // ─── Listen for `morfeus-end-call` tool event to cleanly terminate voice session ───
   useEffect(() => {
     const handleEndCall = () => {
-      isContinuousActiveRef.current = false;
+      isHandsFreeActiveRef.current = false;
       tauriApi.setContinuousMode(false).catch(() => {});
-      if (statusRef.current === 'recording') {
+      if (isMacOS) {
+        tauriApi.stopHandsfreeSession().catch(() => {});
+      }
+      setHandsFreePhase('stopped');
+      setHandsFreeNotice(null);
+      if (statusRef.current === 'recording' && (!isMacOS || usingNativeRef.current)) {
         stopRecordingRef.current();
       } else {
         stopWaveform();
@@ -473,40 +649,39 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     return () => {
       window.removeEventListener('morfeus-end-call', handleEndCall);
     };
-  }, [setStatus, stopWaveform]);
+  }, [setHandsFreeNotice, setHandsFreePhase, setStatus, stopWaveform]);
 
-  // ─── Continuous Mode Auto-Arm Watchdog ────────────────────────────────────
-  // Ensures that whenever Continuous Mode is active and AI is not speaking/generating,
-  // the microphone remains reliably armed and listening for the user's turn.
+  // ─── Non-macOS (Windows) Hands-Free Auto-Arm Watchdog ─────────────────────
   useEffect(() => {
-    if (!isContinuousActive) return;
+    if (isMacOS || !isHandsFreeActive) return;
 
     const checkAndArm = () => {
-      const isSpeaking = useVoiceStore.getState().isSpeaking;
-      const isStreaming = useChatStore.getState().isStreaming;
-      const isBusy = isSpeaking || isStreaming || isStartingRef.current;
-      if (isContinuousActiveRef.current && statusRef.current === 'idle' && !isBusy) {
+      const speaking = useVoiceStore.getState().isSpeaking;
+      const streaming = useChatStore.getState().isStreaming;
+      const isBusy = speaking || streaming || isStartingRef.current;
+      if (isHandsFreeActiveRef.current && statusRef.current === 'idle' && !isBusy) {
         startRecordingRef.current();
       }
     };
 
-    // Immediately check if we should arm
     checkAndArm();
-
     const interval = setInterval(checkAndArm, 800);
     return () => clearInterval(interval);
-  }, [isContinuousActive]);
+  }, [isHandsFreeActive]);
 
-  // ─── If voice readout is turned off, disengage Continuous Mode and stop mic ─
+  // ─── If voice readout is turned off, disengage Hands-Free and stop mic ────
   useEffect(() => {
-    if (!settings.tts_enabled && isContinuousActive) {
+    if (!settings.tts_enabled && isHandsFreeActive) {
       updateSettings({ continuous_voice: false });
       tauriApi.setContinuousMode(false).catch(() => {});
-      if (statusRef.current === 'recording') {
+      if (isMacOS) {
+        tauriApi.stopHandsfreeSession().catch(() => {});
+      } else if (statusRef.current === 'recording') {
         stopRecordingRef.current();
       }
+      setHandsFreePhase('stopped');
     }
-  }, [settings.tts_enabled, isContinuousActive, updateSettings]);
+  }, [settings.tts_enabled, isHandsFreeActive, updateSettings, setHandsFreePhase]);
 
   // ─── Interaction Handlers ─────────────────────────────────────────────────
 
@@ -537,6 +712,19 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     isHandlingClick.current = true;
     setTimeout(() => { isHandlingClick.current = false; }, 300);
 
+    // In Hands-Free mode on macOS: clicking the mic while AI speaks immediately interrupts AI,
+    // or if idle/listening, stops Hands-Free cleanly.
+    if (isHandsFreeActive && isMacOS) {
+      if (useVoiceStore.getState().isSpeaking || useChatStore.getState().isStreaming) {
+        interruptAiSpeech(true);
+        showTransientNotice("Stopped — I'm listening", 2000);
+        return;
+      }
+      interruptAiSpeech(true);
+      updateSettings({ continuous_voice: false });
+      return;
+    }
+
     // If AI is currently speaking or streaming, clicking the voice button immediately silences it and begins listening
     if (useVoiceStore.getState().isSpeaking || useChatStore.getState().isStreaming) {
       interruptAiSpeech(true);
@@ -555,24 +743,27 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     }
   };
 
-  const handleToggleContinuous = (e: React.MouseEvent) => {
+  const handleToggleHandsFree = (e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    const nextVal = !isContinuousActive;
+    const nextVal = !isHandsFreeActive;
+    if (!nextVal) {
+      // Turning off Hands-Free immediately silences any active Phonon/Kokoro speech & stream
+      // so queued sentences never leak into afplay/say after the AEC daemon closes.
+      interruptAiSpeech(true);
+    }
     updateSettings({
       continuous_voice: nextVal,
-      ...(nextVal ? { tts_enabled: true } : {})
+      ...(nextVal ? { tts_enabled: true } : {}),
     });
-    tauriApi.setContinuousMode(nextVal).catch(() => {});
 
-    if (nextVal) {
-      if (status === 'idle') {
-        setTimeout(() => {
-          startRecording();
-        }, 100);
-      }
-    } else {
-      if (status === 'recording') {
+    if (!isMacOS) {
+      tauriApi.setContinuousMode(nextVal).catch(() => {});
+      if (nextVal) {
+        if (status === 'idle') {
+          setTimeout(() => startRecording(), 100);
+        }
+      } else if (status === 'recording') {
         stopRecording();
       }
     }
@@ -590,10 +781,13 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
     );
   }
 
+  const isUserActivelySpeaking =
+    handsFreePhase === 'user_speaking' || handsFreePhase === 'barge_in';
+
   return (
     <div className={cn('relative flex items-center gap-1.5', className)}>
       <AnimatePresence>
-        {isRecording && (
+        {isRecording && !isHandsFreeActive && (
           <motion.div
             initial={{ opacity: 0, width: 0 }}
             animate={{ opacity: 1, width: 'auto' }}
@@ -605,7 +799,7 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
                 key={i}
                 animate={{ height: `${Math.max(4, val * 20)}px` }}
                 transition={{ duration: 0.08 }}
-                className={cn("w-0.5 rounded-full", isContinuousActive && isSpeaking ? "bg-amber-400" : "bg-violet-400")}
+                className="w-0.5 rounded-full bg-violet-400"
                 style={{ minHeight: 4, maxHeight: 20 }}
               />
             ))}
@@ -623,55 +817,61 @@ export const VoiceButton: React.FC<VoiceButtonProps> = ({ currentInput = '', onT
         whileTap={{ scale: 0.92 }}
         className={cn(
           'p-2 rounded-xl transition-all duration-150',
-          isRecording
-            ? (isContinuousActive && isSpeaking
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-[0_0_12px_rgba(245,158,11,0.25)] animate-pulse'
-                : 'bg-red-500/20 text-red-400 border border-red-500/40 shadow-[0_0_12px_rgba(239,68,68,0.3)] animate-pulse')
+          isHandsFreeActive
+            ? isUserActivelySpeaking
+              ? 'bg-violet-500/25 text-violet-200 border border-violet-400/50 shadow-[0_0_14px_rgba(139,92,246,0.35)]'
+              : isSpeaking
+              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40 shadow-[0_0_12px_rgba(245,158,11,0.25)]'
+              : isTranscribing
+              ? 'bg-violet-500/20 text-violet-300 border border-violet-500/40 animate-pulse'
+              : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 border border-emerald-500/35 shadow-[0_0_10px_rgba(16,185,129,0.2)]'
+            : isRecording
+            ? 'bg-red-500/20 text-red-400 border border-red-500/40 shadow-[0_0_12px_rgba(239,68,68,0.3)] animate-pulse'
             : isTranscribing
             ? 'bg-violet-500/20 text-violet-400 border border-violet-500/40 animate-pulse-slow'
-            : isContinuousActive
-            ? 'bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20 border border-emerald-500/30'
             : 'text-zinc-400 hover:text-white hover:bg-white/8 border border-transparent'
         )}
         title={
-          isRecording
-            ? (isContinuousActive && isSpeaking
-                ? 'Continuous Mode (Full-Duplex): AI is speaking... Speak into your mic to Barge-in & interrupt AI'
-                : (isPttMode ? 'Release to send' : 'Listening... Click to finish speaking & send'))
+          isHandsFreeActive
+            ? isSpeaking
+              ? 'Hands-Free Voice Active: Speak anytime to interrupt Morfeus, or click to silence'
+              : 'Hands-Free Voice Listening: Speak naturally, or click to stop Hands-Free'
+            : isRecording
+            ? (isPttMode ? 'Release to send' : 'Listening... Click to finish speaking & send')
             : isTranscribing
             ? 'Transcribing speech…'
-            : isContinuousActive
-            ? 'Continuous Voice ON: Click to talk / Click to stop'
             : (isPttMode ? 'Hold to record (PTT)' : 'Click to start recording')
         }
       >
-        {isRecording
-          ? <Square size={17} className={cn(isContinuousActive && isSpeaking ? "fill-amber-300" : "fill-red-400")} />
+        {isRecording && !isHandsFreeActive
+          ? <Square size={17} className="fill-red-400" />
+          : isHandsFreeActive && isSpeaking
+          ? <Square size={17} className="fill-amber-300" />
           : isTranscribing
           ? <Mic size={17} className="animate-pulse text-violet-400" />
           : <Mic size={17} />
         }
       </motion.button>
 
-      {/* Continuous Hands-Free Conversation Toggle Pill */}
+      {/* Hands-Free Voice Toggle Pill */}
       <motion.button
         type="button"
         whileTap={{ scale: 0.94 }}
-        onClick={handleToggleContinuous}
+        onClick={handleToggleHandsFree}
         className={cn(
-          'hidden sm:flex items-center gap-1 px-2.5 py-1 rounded-full text-[11px] font-medium transition-all select-none',
-          isContinuousActive
-            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 shadow-[0_0_8px_rgba(16,185,129,0.2)] hover:bg-emerald-500/20'
+          'hidden sm:flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-medium transition-all select-none',
+          isHandsFreeActive
+            ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/40 shadow-[0_0_10px_rgba(16,185,129,0.25)] hover:bg-emerald-500/25'
             : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/5 border border-white/5'
         )}
         title={
-          isContinuousActive
-            ? 'Continuous Hands-Free + Full-Duplex VAD Barge-in is ACTIVE: You can speak at any time, even while Morfeus is speaking, to instantly barge in and interrupt. Click to turn off.'
-            : 'Click to enable Continuous Hands-Free Conversation with Full-Duplex VAD Barge-in'
+          isHandsFreeActive
+            ? 'Hands-Free Voice is ON: Full-duplex listening — speak anytime, even over Morfeus, to interrupt naturally. Click to turn off.'
+            : 'Enable Hands-Free Voice: Talk naturally like a human conversation and interrupt Morfeus anytime by speaking'
         }
       >
-        <InfinityIcon size={13} className={cn(isContinuousActive && 'text-emerald-400 animate-pulse')} />
-        <span>Continuous</span>
+        <AudioLines size={13} className={cn(isHandsFreeActive && 'text-emerald-400 animate-pulse')} />
+        <span>Hands-Free</span>
       </motion.button>
     </div>
   );

@@ -46,34 +46,16 @@ impl McpClient {
         let cmd_to_run = if command == "npx" { "npx.cmd" } else if command == "npm" { "npm.cmd" } else { command };
 
         #[cfg(not(target_os = "windows"))]
-        let resolved_cmd = {
-            if !command.contains('/') {
-                let home = std::env::var("HOME").unwrap_or_default();
-                let candidates = [
-                    format!("/opt/homebrew/bin/{}", command),
-                    format!("/usr/local/bin/{}", command),
-                    format!("{}/.cargo/bin/{}", home, command),
-                    format!("{}/.local/bin/{}", home, command),
-                ];
-                candidates
-                    .into_iter()
-                    .find(|p| std::path::Path::new(p).exists())
-                    .unwrap_or_else(|| command.to_string())
-            } else {
-                command.to_string()
-            }
-        };
+        let resolved_cmd = crate::commands::shell::resolve_binary_in_developer_path(command)
+            .unwrap_or_else(|| command.to_string());
         #[cfg(not(target_os = "windows"))]
         let cmd_to_run = resolved_cmd.as_str();
 
         let mut final_envs = envs.clone();
         #[cfg(not(target_os = "windows"))]
         {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            let home = std::env::var("HOME").unwrap_or_default();
-            let extra_paths = format!("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{}/.cargo/bin:{}/.local/bin", home, home);
-            let merged_path = format!("{}:{}", extra_paths, current_path);
-            final_envs.entry("PATH".to_string()).or_insert(merged_path);
+            let dev_path = crate::commands::shell::build_developer_path();
+            final_envs.entry("PATH".to_string()).or_insert(dev_path);
         }
 
         let mut child = Command::new(cmd_to_run)

@@ -4,7 +4,7 @@ import {
   X, Server, Mic, Volume2, Check, AlertCircle,
   Loader2, RefreshCw, ChevronDown, ChevronUp, Zap, Bug, FolderOpen, Terminal, Copy, FileText,
   Plug, Plus, Trash2, PlugZap, ChevronRight, WifiOff, Play, Square, Atom, HelpCircle, Search, Sparkles,
-  Layers, Database, Globe, Brain, Box,
+  Layers, Database, Globe, Brain, Box, AudioLines, Download,
 } from 'lucide-react';
 import { MCP_PRESETS, McpPreset } from '@/lib/mcpPresets';
 import { useSettingsStore, PROVIDER_PRESETS, DEFAULT_PROVIDERS, ConfiguredModelOption } from '@/stores/settingsStore';
@@ -13,7 +13,7 @@ import { useVoiceStore } from '@/stores/voiceStore';
 import { testConnection, fetchModels } from '@/lib/api';
 import { tauriApi } from '@/lib/tauri';
 import { cn } from '@/lib/utils';
-import { KOKORO_VOICES, DEFAULT_KOKORO_VOICE, kokoroSpeak, kokoroPreview, kokoroStop, getEngineState, speechQueue } from '@/lib/kokoroTts';
+import { KOKORO_VOICES, PHONON_VOICES, PHONON_EXTRA_VOICES, DEFAULT_KOKORO_VOICE, kokoroSpeak, kokoroPreview, kokoroStop, getEngineState, speechQueue } from '@/lib/kokoroTts';
 import { Model, AppSettings, McpServerConfig, ModelProviderConfig, ModelCatalogItem } from '@/types';
 
 type SettingsTab = 'connection' | 'parameters' | 'voice' | 'developer' | 'mcp';
@@ -1122,27 +1122,93 @@ const VoiceTab: React.FC<{
   const [engineStatus, setEngineStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>(
     getEngineState().state
   );
+  const [phononStatus, setPhononStatus] = useState<'checking' | 'not_installed' | 'installing' | 'ready' | 'unavailable' | 'error'>('checking');
+  const [phononError, setPhononError] = useState<string | null>(null);
+  const [phononExpanded, setPhononExpanded] = useState<boolean>(true);
+  const [showMorePhonon, setShowMorePhonon] = useState<boolean>(false);
+  const [kokoroExpanded, setKokoroExpanded] = useState<boolean>(
+    !(settings.tts_voice || '').startsWith('phonon_')
+  );
 
-  useEffect(() => {
-    tauriApi.isKokoroRunning().then((running) => {
-      if (running) {
+  const syncEngineStatus = useCallback(async () => {
+    try {
+      const st = await tauriApi.getTtsEnginesStatus();
+      if (st.kokoro_ready) {
         setEngineStatus('ready');
-      } else {
-        setEngineStatus('loading');
-        tauriApi.startKokoroServer().then((ok) => {
-          setEngineStatus(ok ? 'ready' : 'error');
-        }).catch(() => setEngineStatus('error'));
+        if (!st.phonon_available) {
+          setPhononStatus('unavailable');
+        } else if (st.phonon_installed || st.phonon_loaded) {
+          setPhononStatus('ready');
+        } else {
+          setPhononStatus('not_installed');
+        }
+        return;
       }
-    });
+      setEngineStatus('loading');
+      const ok = await tauriApi.startKokoroServer();
+      setEngineStatus(ok ? 'ready' : 'error');
+      if (ok) {
+        const nextSt = await tauriApi.getTtsEnginesStatus();
+        if (!nextSt.phonon_available) {
+          setPhononStatus('unavailable');
+        } else if (nextSt.phonon_installed || nextSt.phonon_loaded) {
+          setPhononStatus('ready');
+        } else {
+          setPhononStatus('not_installed');
+        }
+      } else {
+        setPhononStatus('error');
+      }
+    } catch {
+      setEngineStatus('error');
+      setPhononStatus('error');
+    }
   }, []);
 
+  useEffect(() => {
+    syncEngineStatus();
+  }, [syncEngineStatus]);
+
   const activeVoice = settings.tts_voice || DEFAULT_KOKORO_VOICE;
+
+  const handleInstallPhonon = async (): Promise<boolean> => {
+    if (phononStatus === 'installing') return false;
+    setPhononError(null);
+    setPhononStatus('installing');
+    try {
+      const st = await tauriApi.installPhononVoices();
+      setEngineStatus(st.kokoro_ready ? 'ready' : 'error');
+      if (st.phonon_installed || st.phonon_loaded) {
+        setPhononStatus('ready');
+        setPhononExpanded(true);
+        return true;
+      }
+      setPhononStatus('error');
+      setPhononError('Phonon installation did not finish cleanly.');
+      return false;
+    } catch (err: any) {
+      setPhononStatus('error');
+      setPhononError(String(err?.message || err || 'Install failed'));
+      return false;
+    }
+  };
+
+  const handleSelectPhononVoice = async (voiceId: string) => {
+    updateSettings({ tts_voice: voiceId });
+    if (phononStatus !== 'ready') {
+      await handleInstallPhonon();
+    }
+  };
 
   const handlePreview = async (voiceId: string) => {
     if (previewingId) {
       kokoroStop();
       setPreviewingId(null);
       return;
+    }
+    if (voiceId.startsWith('phonon_') && phononStatus !== 'ready') {
+      const ok = await handleInstallPhonon();
+      if (!ok) return;
     }
     setPreviewingId(voiceId);
     try {
@@ -1152,13 +1218,17 @@ const VoiceTab: React.FC<{
     }
   };
 
+  const visiblePhononVoices = showMorePhonon
+    ? [...PHONON_VOICES, ...PHONON_EXTRA_VOICES]
+    : PHONON_VOICES;
+
   return (
     <div className="space-y-4">
       {/* TTS Enable Toggle */}
       <div className="flex items-center justify-between p-3 bg-white/3 rounded-xl border border-white/8">
         <div>
           <p className="text-xs text-zinc-300 font-medium">Text-to-Speech</p>
-          <p className="text-[10px] text-zinc-600">AI reads responses aloud using Kokoro neural voices</p>
+          <p className="text-[10px] text-zinc-500">AI reads responses aloud using local Phonon or Kokoro neural voices</p>
         </div>
         <button
           onClick={() => {
@@ -1181,15 +1251,195 @@ const VoiceTab: React.FC<{
         </button>
       </div>
 
+      {/* Phonon Engine Card (Gradium / Kyutai Mimi — Natural English) */}
+      <div className="rounded-xl border border-teal-500/25 bg-teal-950/15 overflow-hidden">
+        {/* Header */}
+        <div
+          onClick={() => setPhononExpanded((prev) => !prev)}
+          className="flex items-center gap-3 p-3 border-b border-white/8 cursor-pointer hover:bg-white/[0.02] transition-colors"
+        >
+          <div className="w-9 h-9 rounded-full bg-teal-500/20 border border-teal-400/40 flex items-center justify-center flex-shrink-0 text-teal-300">
+            <AudioLines size={18} />
+          </div>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2">
+              <p className="text-xs font-semibold text-white">Phonon</p>
+              {activeVoice.startsWith('phonon_') && (
+                <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-teal-500/20 text-teal-300 border border-teal-500/30">
+                  Active
+                </span>
+              )}
+            </div>
+            <p className="text-[10px] font-semibold text-teal-400 uppercase tracking-wide">Natural English</p>
+            <p className="text-[10px] text-zinc-400 mt-0.5">8 voices · 164 MB · ~300 MB RAM</p>
+          </div>
+          <div className="flex items-center gap-2 flex-shrink-0">
+            {phononStatus === 'checking' && (
+              <div className="flex items-center gap-1 text-[10px] text-zinc-400">
+                <Loader2 size={10} className="animate-spin" />
+                Checking…
+              </div>
+            )}
+            {phononStatus === 'installing' && (
+              <div className="flex items-center gap-1 text-[10px] text-teal-300">
+                <Loader2 size={10} className="animate-spin" />
+                Installing…
+              </div>
+            )}
+            {phononStatus === 'ready' && (
+              <div className="flex items-center gap-1 text-[10px] text-emerald-400">
+                <div className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                Ready
+              </div>
+            )}
+            {phononStatus === 'error' && (
+              <span className="flex items-center gap-1 text-[10px] text-red-400">
+                <AlertCircle size={10} />
+                Error
+              </span>
+            )}
+            {phononExpanded ? (
+              <ChevronUp size={14} className="text-zinc-500" />
+            ) : (
+              <ChevronDown size={14} className="text-zinc-500" />
+            )}
+          </div>
+        </div>
+
+        {phononExpanded && (
+          <div>
+            <div className="px-3 pt-2.5 pb-2 space-y-1">
+              <p className="text-[11px] text-zinc-200">Quick to start and light on RAM. English only.</p>
+              <p className="text-[10px] text-zinc-500">
+                Model and voices by Gradium (Apache-2.0), built on Kyutai&apos;s Mimi.
+              </p>
+              {phononError && (
+                <p className="text-[10px] text-red-400 pt-1">{phononError}</p>
+              )}
+              {phononStatus !== 'ready' && (
+                <button
+                  type="button"
+                  disabled={phononStatus === 'installing' || phononStatus === 'checking'}
+                  onClick={handleInstallPhonon}
+                  className={cn(
+                    'mt-2 w-full py-2 px-3 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-all',
+                    phononStatus === 'installing'
+                      ? 'bg-teal-600/30 text-teal-200 border border-teal-500/40 cursor-wait'
+                      : 'bg-teal-500 hover:bg-teal-400 text-zinc-950 shadow-md shadow-teal-950/40'
+                  )}
+                >
+                  {phononStatus === 'installing' ? (
+                    <>
+                      <Loader2 size={13} className="animate-spin" />
+                      <span>Installing Phonon (164 MB)…</span>
+                    </>
+                  ) : (
+                    <>
+                      <Download size={13} />
+                      <span>Install · 164 MB</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+
+            {/* Phonon Voice List */}
+            <div className="divide-y divide-white/5 border-t border-white/6">
+              {visiblePhononVoices.map((voice) => {
+                const isActive = activeVoice === voice.id;
+                const isPreviewing = previewingId === voice.id;
+                return (
+                  <div
+                    key={voice.id}
+                    onClick={() => handleSelectPhononVoice(voice.id)}
+                    className={cn(
+                      'flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors',
+                      isActive ? 'bg-teal-500/12' : 'hover:bg-white/4'
+                    )}
+                  >
+                    {/* Radio */}
+                    <div className={cn(
+                      'w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 transition-colors',
+                      isActive ? 'border-teal-400 bg-teal-400' : 'border-zinc-600'
+                    )}>
+                      {isActive && <div className="w-1.5 h-1.5 rounded-full bg-zinc-950" />}
+                    </div>
+
+                    {/* Label & subtle style */}
+                    <div className="flex-1 min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className={cn(
+                          'text-sm font-medium',
+                          isActive ? 'text-white' : 'text-zinc-300'
+                        )}>
+                          {voice.label}
+                        </span>
+                        {voice.accent === 'British' && (
+                          <span className="text-[9px] text-zinc-500 font-normal">🇬🇧</span>
+                        )}
+                        {voice.gender === 'male' && (
+                          <span className="text-[9px] text-zinc-500 font-normal">♂</span>
+                        )}
+                      </div>
+                      {voice.description && (
+                        <p className="text-[10px] text-zinc-500 truncate">{voice.description}</p>
+                      )}
+                    </div>
+
+                    {/* Preview Play Button */}
+                    <button
+                      type="button"
+                      onClick={(e) => { e.stopPropagation(); handlePreview(voice.id); }}
+                      className={cn(
+                        'w-6 h-6 rounded-full flex items-center justify-center transition-all flex-shrink-0',
+                        isPreviewing
+                          ? 'bg-teal-500 text-zinc-950'
+                          : 'text-zinc-500 hover:text-teal-300 hover:bg-teal-500/15'
+                      )}
+                      title={isPreviewing ? 'Stop preview' : 'Preview voice'}
+                    >
+                      {isPreviewing
+                        ? <Square size={9} fill="currentColor" />
+                        : <Play size={9} fill="currentColor" />}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Expand/Collapse Extra English Phonon Voices */}
+            <button
+              type="button"
+              onClick={() => setShowMorePhonon((prev) => !prev)}
+              className="w-full py-2 text-[11px] font-medium text-teal-400/90 hover:text-teal-300 hover:bg-white/[0.03] border-t border-white/6 transition-colors"
+            >
+              {showMorePhonon
+                ? 'Show fewer voices'
+                : `Show ${PHONON_EXTRA_VOICES.length} more Phonon voices`}
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Kokoro Engine Card */}
       <div className="rounded-xl border border-white/10 bg-white/3 overflow-hidden">
         {/* Header */}
-        <div className="flex items-center gap-3 p-3 border-b border-white/8">
+        <div
+          onClick={() => setKokoroExpanded((prev) => !prev)}
+          className="flex items-center gap-3 p-3 border-b border-white/8 cursor-pointer hover:bg-white/[0.02] transition-colors"
+        >
           <div className="w-9 h-9 rounded-full bg-violet-600/20 border border-violet-500/30 flex items-center justify-center text-lg flex-shrink-0">
             🔊
           </div>
           <div className="flex-1 min-w-0">
-            <p className="text-xs font-semibold text-white">Kokoro</p>
+            <div className="flex items-center gap-2">
+              <p className="text-xs font-semibold text-white">Kokoro</p>
+              {!activeVoice.startsWith('phonon_') && (
+                <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-violet-500/20 text-violet-300 border border-violet-500/30">
+                  Active
+                </span>
+              )}
+            </div>
             <p className="text-[10px] font-semibold text-violet-400 uppercase tracking-wide">Best Quality</p>
             <p className="text-[10px] text-zinc-500 mt-0.5">22 voices · 330 MB · ~650 MB RAM</p>
           </div>
@@ -1209,79 +1459,86 @@ const VoiceTab: React.FC<{
             {engineStatus === 'error' && (
               <button
                 type="button"
-                onClick={() => {
-                  setEngineStatus('loading');
-                  tauriApi.startKokoroServer().then((ok) => {
-                    setEngineStatus(ok ? 'ready' : 'error');
-                  }).catch(() => setEngineStatus('error'));
+                onClick={(e) => {
+                  e.stopPropagation();
+                  syncEngineStatus();
                 }}
                 className="flex items-center gap-1 text-[10px] text-red-400 hover:text-red-300 hover:underline cursor-pointer"
-                title="Click to retry launching Kokoro Neural TTS server"
+                title="Click to retry launching Neural TTS server"
               >
                 <AlertCircle size={10} />
                 <span>Error (Retry)</span>
               </button>
             )}
+            {kokoroExpanded ? (
+              <ChevronUp size={14} className="text-zinc-500" />
+            ) : (
+              <ChevronDown size={14} className="text-zinc-500" />
+            )}
           </div>
         </div>
 
-        <p className="text-[10px] text-zinc-600 px-3 pt-2 pb-1">Some voices may not work on all devices.</p>
+        {kokoroExpanded && (
+          <>
+            <p className="text-[10px] text-zinc-600 px-3 pt-2 pb-1">Some voices may not work on all devices.</p>
 
-        {/* Voice List */}
-        <div className="divide-y divide-white/5">
-          {KOKORO_VOICES.map((voice) => {
-            const isActive = activeVoice === voice.id;
-            const isPreviewing = previewingId === voice.id;
-            return (
-              <div
-                key={voice.id}
-                onClick={() => updateSettings({ tts_voice: voice.id })}
-                className={cn(
-                  'flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors',
-                  isActive ? 'bg-violet-600/10' : 'hover:bg-white/4'
-                )}
-              >
-                {/* Radio */}
-                <div className={cn(
-                  'w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 transition-colors',
-                  isActive ? 'border-violet-500 bg-violet-500' : 'border-zinc-600'
-                )}>
-                  {isActive && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
-                </div>
+            {/* Voice List */}
+            <div className="divide-y divide-white/5">
+              {KOKORO_VOICES.map((voice) => {
+                const isActive = activeVoice === voice.id;
+                const isPreviewing = previewingId === voice.id;
+                return (
+                  <div
+                    key={voice.id}
+                    onClick={() => updateSettings({ tts_voice: voice.id })}
+                    className={cn(
+                      'flex items-center gap-3 px-3 py-2.5 cursor-pointer transition-colors',
+                      isActive ? 'bg-violet-600/10' : 'hover:bg-white/4'
+                    )}
+                  >
+                    {/* Radio */}
+                    <div className={cn(
+                      'w-4 h-4 rounded-full border-2 flex items-center justify-center flex-shrink-0 transition-colors',
+                      isActive ? 'border-violet-500 bg-violet-500' : 'border-zinc-600'
+                    )}>
+                      {isActive && <div className="w-1.5 h-1.5 rounded-full bg-white" />}
+                    </div>
 
-                {/* Label */}
-                <span className={cn(
-                  'flex-1 text-sm font-medium',
-                  isActive ? 'text-white' : 'text-zinc-400'
-                )}>
-                  {voice.label}
-                  {voice.accent === 'British' && (
-                    <span className="ml-1.5 text-[9px] text-zinc-600 font-normal">🇬🇧</span>
-                  )}
-                  {voice.gender === 'male' && (
-                    <span className="ml-1.5 text-[9px] text-zinc-600 font-normal">♂</span>
-                  )}
-                </span>
+                    {/* Label */}
+                    <span className={cn(
+                      'flex-1 text-sm font-medium',
+                      isActive ? 'text-white' : 'text-zinc-400'
+                    )}>
+                      {voice.label}
+                      {voice.accent === 'British' && (
+                        <span className="ml-1.5 text-[9px] text-zinc-600 font-normal">🇬🇧</span>
+                      )}
+                      {voice.gender === 'male' && (
+                        <span className="ml-1.5 text-[9px] text-zinc-600 font-normal">♂</span>
+                      )}
+                    </span>
 
-                {/* Preview Play Button */}
-                <button
-                  onClick={(e) => { e.stopPropagation(); handlePreview(voice.id); }}
-                  className={cn(
-                    'w-6 h-6 rounded-full flex items-center justify-center transition-all flex-shrink-0',
-                    isPreviewing
-                      ? 'bg-violet-500 text-white'
-                      : 'text-zinc-600 hover:text-violet-400 hover:bg-violet-500/10'
-                  )}
-                  title={isPreviewing ? 'Stop preview' : 'Preview voice'}
-                >
-                  {isPreviewing
-                    ? <Square size={9} fill="currentColor" />
-                    : <Play size={9} fill="currentColor" />}
-                </button>
-              </div>
-            );
-          })}
-        </div>
+                    {/* Preview Play Button */}
+                    <button
+                      onClick={(e) => { e.stopPropagation(); handlePreview(voice.id); }}
+                      className={cn(
+                        'w-6 h-6 rounded-full flex items-center justify-center transition-all flex-shrink-0',
+                        isPreviewing
+                          ? 'bg-violet-500 text-white'
+                          : 'text-zinc-600 hover:text-violet-400 hover:bg-violet-500/10'
+                      )}
+                      title={isPreviewing ? 'Stop preview' : 'Preview voice'}
+                    >
+                      {isPreviewing
+                        ? <Square size={9} fill="currentColor" />
+                        : <Play size={9} fill="currentColor" />}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Speaking Rate */}
@@ -1319,22 +1576,28 @@ const VoiceTab: React.FC<{
           />
         </Field>
 
-        {/* Continuous Conversation (Hands-Free) */}
+        {/* Hands-Free Voice (Full-Duplex) */}
         <div className="flex items-center justify-between mt-3 p-3 bg-white/3 rounded-xl border border-white/8">
           <div>
-            <p className="text-xs text-zinc-300 font-medium">Continuous Conversation (Hands-Free)</p>
-            <p className="text-[10px] text-zinc-500">Automatically re-opens mic after AI speaks for continuous back-and-forth</p>
+            <p className="text-xs text-zinc-300 font-medium">Hands-Free Voice (Full-Duplex)</p>
+            <p className="text-[10px] text-zinc-500">Talk naturally like a human — speak over Morfeus anytime to interrupt and take the floor</p>
           </div>
           <button
-            onClick={() => updateSettings({ continuous_voice: !(settings.continuous_voice ?? true) })}
+            onClick={() => {
+              const next = !(settings.continuous_voice ?? false);
+              updateSettings({
+                continuous_voice: next,
+                ...(next ? { tts_enabled: true } : {}),
+              });
+            }}
             className={cn(
               'w-10 h-6 rounded-full transition-all relative flex-shrink-0',
-              (settings.continuous_voice ?? true) ? 'bg-emerald-600' : 'bg-zinc-800 border border-white/10'
+              settings.continuous_voice ? 'bg-emerald-600' : 'bg-zinc-800 border border-white/10'
             )}
           >
             <div className={cn(
               'absolute top-1 w-4 h-4 rounded-full bg-white transition-all shadow',
-              (settings.continuous_voice ?? true) ? 'left-5' : 'left-1'
+              settings.continuous_voice ? 'left-5' : 'left-1'
             )} />
           </button>
         </div>
@@ -1387,6 +1650,27 @@ const DeveloperTab: React.FC<{
         <div className={cn(
           'absolute top-1 w-4 h-4 rounded-full bg-white transition-all shadow',
           settings.debug_mode ? 'left-5' : 'left-1'
+        )} />
+      </button>
+    </div>
+
+    <div className="flex items-center justify-between p-3 bg-white/3 rounded-xl border border-white/8">
+      <div>
+        <p className="text-xs text-zinc-200 font-medium">Auto-Approve Agent Coder Commands</p>
+        <p className="text-[10px] text-zinc-500 mt-0.5">
+          Automatically approve terminal commands, background dev servers, and project file deletions in Agent Coder without pausing for confirmation.
+        </p>
+      </div>
+      <button
+        onClick={() => updateSettings({ auto_approve_coder_tools: !settings.auto_approve_coder_tools })}
+        className={cn(
+          'w-10 h-6 rounded-full transition-all relative flex-shrink-0 ml-3',
+          settings.auto_approve_coder_tools ? 'bg-amber-500' : 'bg-zinc-800 border border-white/10'
+        )}
+      >
+        <div className={cn(
+          'absolute top-1 w-4 h-4 rounded-full bg-white transition-all shadow',
+          settings.auto_approve_coder_tools ? 'left-5' : 'left-1'
         )} />
       </button>
     </div>

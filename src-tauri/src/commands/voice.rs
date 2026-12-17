@@ -5,7 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
-static SPEECH_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub(crate) static SPEECH_GENERATION: AtomicU64 = AtomicU64::new(0);
+/// True only while TTS audio is physically playing through the speakers (afplay / say).
+/// Used by the Hands-Free engine for precise echo gating (not set during synthesis gaps).
+pub static AI_AUDIO_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Set by the Hands-Free engine when the user barges in. While set, TTS playback is refused
+/// with a `tts-held` error so the frontend speech queue pauses instead of racing ahead.
+pub static HANDSFREE_TTS_HOLD: AtomicBool = AtomicBool::new(false);
 static RECORDING_SESSION_ID: AtomicU64 = AtomicU64::new(0);
 pub static IS_CONTINUOUS_MODE: AtomicBool = AtomicBool::new(false);
 pub static IS_AI_SPEAKING: AtomicBool = AtomicBool::new(false);
@@ -40,7 +46,7 @@ extern "C" {
 const MAC_SPEECH_EMBEDDED: &[u8] = include_bytes!(env!("MAC_SPEECH_BIN"));
 
 #[cfg(target_os = "macos")]
-fn resolve_mac_speech_bin() -> Result<std::path::PathBuf, String> {
+pub(crate) fn resolve_mac_speech_bin() -> Result<std::path::PathBuf, String> {
     let compiled_path = std::path::Path::new(env!("MAC_SPEECH_BIN"));
     if compiled_path.exists() {
         return Ok(compiled_path.to_path_buf());
@@ -649,20 +655,45 @@ pub async fn speak_text(text: String, rate: Option<f64>, voiceId: Option<String>
     let rate_val = rate.unwrap_or(1.0);
     let wpm = (175.0 * rate_val) as i32;
     
+    if HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+        return Err("tts-held: user is speaking".to_string());
+    }
+    let gen = SPEECH_GENERATION.load(Ordering::SeqCst);
+
     let mut cmd = tokio::process::Command::new("say");
     cmd.args(["-r", &wpm.to_string()]);
 
     if let Some(ref voice) = voiceId {
-        if !voice.trim().is_empty() {
-            cmd.args(["-v", voice]);
+        let v = voice.trim();
+        // Never pass neural voice IDs (phonon_*, af_*, am_*, bf_*, bm_*) as a macOS `say -v` name
+        let is_neural_id = v.starts_with("phonon_")
+            || v.starts_with("af_")
+            || v.starts_with("am_")
+            || v.starts_with("bf_")
+            || v.starts_with("bm_");
+        if !v.is_empty() && !is_neural_id {
+            cmd.args(["-v", v]);
         }
     }
 
+    if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+        return Err("tts-cancelled".to_string());
+    }
+
     IS_AI_SPEAKING.store(true, Ordering::SeqCst);
+    AI_AUDIO_PLAYING.store(true, Ordering::SeqCst);
     let _ = cmd.arg(&clean)
         .status()
         .await;
+    AI_AUDIO_PLAYING.store(false, Ordering::SeqCst);
     IS_AI_SPEAKING.store(false, Ordering::SeqCst);
+
+    if HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+        return Err("tts-held: interrupted by user".to_string());
+    }
+    if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+        return Err("tts-cancelled".to_string());
+    }
 
     Ok(())
 }
@@ -729,6 +760,8 @@ pub async fn stop_speaking() -> Result<(), String> {
 pub async fn stop_speaking() -> Result<(), String> {
     SPEECH_GENERATION.fetch_add(1, Ordering::SeqCst);
     IS_AI_SPEAKING.store(false, Ordering::SeqCst);
+    AI_AUDIO_PLAYING.store(false, Ordering::SeqCst);
+    super::handsfree::stop_aec_playback_if_active();
     let _ = tokio::process::Command::new("killall").arg("afplay").output().await;
     let _ = tokio::process::Command::new("killall").arg("say").output().await;
     Ok(())
@@ -838,21 +871,91 @@ fn resolve_python3_binary() -> Option<std::path::PathBuf> {
     None
 }
 
-#[tauri::command]
-pub async fn is_kokoro_running() -> bool {
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TtsEnginesStatus {
+    pub kokoro_ready: bool,
+    pub phonon_available: bool,
+    pub phonon_installed: bool,
+    pub phonon_loaded: bool,
+}
+
+async fn fetch_tts_health() -> Option<serde_json::Value> {
     reqwest::Client::new()
         .get("http://127.0.0.1:8880/health")
-        .timeout(std::time::Duration::from_millis(500))
+        .timeout(std::time::Duration::from_millis(800))
         .send()
         .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
+        .ok()?
+        .json::<serde_json::Value>()
+        .await
+        .ok()
+}
+
+#[tauri::command]
+pub async fn is_kokoro_running() -> bool {
+    fetch_tts_health().await.is_some()
+}
+
+#[tauri::command]
+pub async fn get_tts_engines_status() -> Result<TtsEnginesStatus, String> {
+    if let Some(health) = fetch_tts_health().await {
+        let phonon = health.get("phonon");
+        return Ok(TtsEnginesStatus {
+            kokoro_ready: true,
+            phonon_available: phonon.and_then(|p| p.get("available")).and_then(|v| v.as_bool()).unwrap_or(false),
+            phonon_installed: phonon.and_then(|p| p.get("installed")).and_then(|v| v.as_bool()).unwrap_or(false),
+            phonon_loaded: phonon.and_then(|p| p.get("loaded")).and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+    }
+    Ok(TtsEnginesStatus {
+        kokoro_ready: false,
+        phonon_available: false,
+        phonon_installed: false,
+        phonon_loaded: false,
+    })
+}
+
+#[tauri::command]
+pub async fn install_phonon_voices() -> Result<TtsEnginesStatus, String> {
+    // Ensure server is running and supports Phonon (auto-restarts legacy server if needed)
+    let started = start_kokoro_server().await?;
+    if !started {
+        return Err("Local TTS server failed to start. Make sure uv or python3 is installed.".to_string());
+    }
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .post("http://127.0.0.1:8880/v1/phonon/install")
+        .timeout(std::time::Duration::from_secs(180))
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach local TTS server for Phonon install: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let detail = resp.text().await.unwrap_or_default();
+        return Err(format!("Phonon install failed ({}): {}", status, detail));
+    }
+
+    get_tts_engines_status().await
 }
 
 #[tauri::command]
 pub async fn start_kokoro_server() -> Result<bool, String> {
-    if is_kokoro_running().await {
-        return Ok(true);
+    if let Some(health) = fetch_tts_health().await {
+        // If the running daemon is already the upgraded multi-engine server (has `phonon` field), reuse it.
+        if health.get("phonon").is_some() {
+            return Ok(true);
+        }
+        // Upgrade stale legacy server on port 8880 so Phonon voices are available immediately.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = tokio::process::Command::new("sh")
+                .args(["-c", "lsof -ti :8880 | xargs kill -TERM 2>/dev/null || true"])
+                .output()
+                .await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
     }
 
     // If another task is already starting Kokoro, wait for it instead of double-spawning
@@ -925,6 +1028,7 @@ pub async fn start_kokoro_server() -> Result<bool, String> {
         cmd.args([
             "run",
             "--with", "kokoro-onnx",
+            "--with", "ptts",
             "--with", "soundfile",
             "--with", "fastapi",
             "--with", "uvicorn",
@@ -979,34 +1083,41 @@ pub async fn kokoro_speak_native(
     if clean_text.trim().is_empty() {
         return Ok(());
     }
+    #[cfg(target_os = "macos")]
+    if HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+        return Err("tts-held: user is speaking".to_string());
+    }
     let gen = SPEECH_GENERATION.load(Ordering::SeqCst);
+    let voice_id = voice.unwrap_or_else(|| "af_heart".to_string());
+    let speed_val = speed.unwrap_or(1.0);
+    let is_phonon = voice_id.starts_with("phonon_");
     let client = reqwest::Client::new();
     let payload = serde_json::json!({
         "input": clean_text,
-        "voice": voice.unwrap_or_else(|| "af_heart".to_string()),
-        "speed": speed.unwrap_or(1.0)
+        "voice": voice_id,
+        "speed": speed_val
     });
 
     let resp = client
         .post("http://127.0.0.1:8880/v1/audio/speech")
         .json(&payload)
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(std::time::Duration::from_secs(if is_phonon { 60 } else { 30 }))
         .send()
         .await
-        .map_err(|e| format!("Kokoro request failed: {}", e))?;
+        .map_err(|e| format!("TTS request failed: {}", e))?;
 
     if !resp.status().is_success() {
         return Err(format!("Kokoro returned status {}", resp.status()));
     }
 
     if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
-        return Ok(());
+        return Err("tts-cancelled".to_string());
     }
 
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
 
     if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
-        return Ok(());
+        return Err("tts-cancelled".to_string());
     }
 
     let temp_file_name = format!("morfeus_tts_{}.wav", uuid::Uuid::new_v4());
@@ -1017,18 +1128,54 @@ pub async fn kokoro_speak_native(
 
     if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
         let _ = tokio::fs::remove_file(&temp_path).await;
-        return Ok(());
+        return Err("tts-cancelled".to_string());
     }
 
     #[cfg(target_os = "macos")]
     {
+        if HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err("tts-held: user is speaking".to_string());
+        }
+
+        // When Hands-Free Voice is active, play TTS through the same AVAudioEngine
+        // hardware AEC graph so Apple's VoiceProcessingIO subtracts Morfeus's own voice (~35 dB).
+        let playback_rate = if is_phonon { speed_val } else { 1.0 };
+        if let Some(aec_res) = super::handsfree::play_wav_via_aec_if_active(&temp_path, playback_rate).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            if SPEECH_GENERATION.load(Ordering::SeqCst) != gen && !HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+                return Err("tts-cancelled".to_string());
+            }
+            return aec_res;
+        }
+
+        // Re-check SPEECH_GENERATION right before falling through to `afplay` so stopping
+        // Hands-Free mid-synthesis NEVER lets a stale WAV leak out through `afplay`.
+        if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err("tts-cancelled".to_string());
+        }
+
         IS_AI_SPEAKING.store(true, Ordering::SeqCst);
-        let _ = tokio::process::Command::new("afplay")
+        AI_AUDIO_PLAYING.store(true, Ordering::SeqCst);
+        let mut play_cmd = tokio::process::Command::new("afplay");
+        if is_phonon && (speed_val - 1.0).abs() > 0.04 {
+            let clamped = speed_val.clamp(0.5, 2.0);
+            play_cmd.args(["-r", &format!("{:.2}", clamped)]);
+        }
+        let _ = play_cmd
             .arg(&temp_path)
             .status()
             .await;
+        AI_AUDIO_PLAYING.store(false, Ordering::SeqCst);
         IS_AI_SPEAKING.store(false, Ordering::SeqCst);
         let _ = tokio::fs::remove_file(&temp_path).await;
+        if HANDSFREE_TTS_HOLD.load(Ordering::SeqCst) {
+            return Err("tts-held: interrupted by user".to_string());
+        }
+        if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+            return Err("tts-cancelled".to_string());
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1092,38 +1239,68 @@ pub async fn kokoro_preview_native(
     voice: String,
     speed: Option<f64>,
 ) -> Result<(), String> {
+    // Cancel any previous preview or speech cleanly before starting a new preview
+    let gen = SPEECH_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    #[cfg(target_os = "macos")]
+    {
+        super::handsfree::stop_aec_playback_if_active();
+        let _ = tokio::process::Command::new("killall").arg("afplay").output().await;
+        let _ = tokio::process::Command::new("killall").arg("say").output().await;
+    }
+
+    let speed_val = speed.unwrap_or(1.0);
+    let is_phonon = voice.starts_with("phonon_");
     let client = reqwest::Client::new();
     let payload = serde_json::json!({
         "voice": voice,
-        "speed": speed.unwrap_or(1.0)
+        "speed": speed_val
     });
 
     let resp = client
         .post("http://127.0.0.1:8880/preview")
         .json(&payload)
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(if is_phonon { 90 } else { 20 }))
         .send()
         .await
-        .map_err(|e| format!("Kokoro preview failed: {}", e))?;
+        .map_err(|e| format!("TTS preview failed: {}", e))?;
+
+    if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+        return Err("tts-cancelled".to_string());
+    }
 
     if !resp.status().is_success() {
-        return Err(format!("Kokoro returned status {}", resp.status()));
+        return Err(format!("TTS server returned status {}", resp.status()));
     }
 
     let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
 
-    let temp_path = std::env::temp_dir().join("morfeus_preview.wav");
+    if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+        return Err("tts-cancelled".to_string());
+    }
+
+    let temp_path = std::env::temp_dir().join(format!("morfeus_preview_{}.wav", gen));
     tokio::fs::write(&temp_path, &bytes)
         .await
         .map_err(|e| e.to_string())?;
 
+    if SPEECH_GENERATION.load(Ordering::SeqCst) != gen {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return Err("tts-cancelled".to_string());
+    }
+
     #[cfg(target_os = "macos")]
     {
         let _ = tokio::process::Command::new("killall").arg("afplay").output().await;
-        tokio::process::Command::new("afplay")
+        let mut play_cmd = tokio::process::Command::new("afplay");
+        if is_phonon && (speed_val - 1.0).abs() > 0.04 {
+            let clamped = speed_val.clamp(0.5, 2.0);
+            play_cmd.args(["-r", &format!("{:.2}", clamped)]);
+        }
+        let _ = play_cmd
             .arg(&temp_path)
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .status()
+            .await;
+        let _ = tokio::fs::remove_file(&temp_path).await;
     }
 
     #[cfg(target_os = "windows")]

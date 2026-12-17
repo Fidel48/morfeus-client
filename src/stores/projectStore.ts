@@ -16,7 +16,9 @@ interface ProjectStore {
   /** The project Agent Coder is currently working in (null = show the project picker). */
   activeProjectPath: string | null;
   isDiscovering: boolean;
+  refreshTrigger: number;
 
+  refreshProject: () => void;
   openProject: (path: string) => void;
   closeProject: () => void;
   removeProject: (path: string) => void;
@@ -93,6 +95,9 @@ export const useProjectStore = create<ProjectStore>()(
       dismissedPaths: [],
       activeProjectPath: null,
       isDiscovering: false,
+      refreshTrigger: 0,
+
+      refreshProject: () => set((state) => ({ refreshTrigger: (state.refreshTrigger || 0) + 1 })),
 
       openProject: (path) => {
         const clean = path.length > 1 ? path.replace(/[\\/]+$/, '') : path;
